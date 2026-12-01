@@ -12,6 +12,35 @@
 const SESSION_KEY = 'compliq_session';
 const USERS_KEY = 'compliq_users';
 
+/*
+ * Organization scoping.
+ * REUDE Technologies (orgKey 'reudetechnologies') is the platform org: it keeps the built-in demo fleet,
+ * the static Kayathar G97 photos/reports and the original 'reude_fleet_db' localStorage key, unchanged.
+ * Every other organization only ever sees its own data from the API (GET/PUT /api/data/reude_fleet_db and
+ * GET /api/turbines via inspections-view.js); every demo-only source below is gated with isPlatformOrg().
+ */
+const PLATFORM_ORG_KEY = 'reudetechnologies';
+let _currentOrgKey;
+
+function currentOrgKey() {
+  if (_currentOrgKey !== undefined) return _currentOrgKey;
+  let user = null;
+  try { user = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null'); } catch (_) { user = null; }
+  // Same normalisation as the server's organizationKey(), for sessions saved before orgKey existed.
+  _currentOrgKey = String(user?.orgKey || '').trim().toLowerCase()
+    || String(user?.org || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '').replace(/^\d+/, '');
+  return _currentOrgKey;
+}
+
+function isPlatformOrg() {
+  return currentOrgKey() === PLATFORM_ORG_KEY;
+}
+
+/** REUDE keeps its original localStorage keys; other orgs get `<key>:<orgKey>` so nothing leaks between orgs. */
+function orgScopedKey(key) {
+  return isPlatformOrg() ? key : `${key}:${currentOrgKey() || 'unknown'}`;
+}
+
 function avatarStoreKey(email) {
   return 'compliq_avatar:' + String(email || '').trim().toLowerCase();
 }
@@ -52,6 +81,12 @@ function checkAuth() {
     document.getElementById('auth-gate').style.display = 'flex';
     document.getElementById('app-wrap').style.display = 'none';
   } else {
+    // Other orgs load everything from the API; without a token there is nothing to show, so sign in again
+    // (never fall back to the demo data).
+    if (!isPlatformOrg() && !window.CompliQApi?.hasSession()) {
+      redirectToLogin();
+      return;
+    }
     document.getElementById('auth-gate').style.display = 'none';
     document.getElementById('app-wrap').style.display = 'flex';
     const user = JSON.parse(session);
@@ -184,7 +219,7 @@ const DEFAULT_DEFECTS = [
   { id: 'DEF-012', assetId: 5, blade: 'C', dist: 55, type: 'Crack', confidence: 0.85, severity: 3, priority: 'MEDIUM', action: 'UAV re-inspection and 3D photogrammetry within 21 days', status: 'Pending', method: 'Drone RGB', gps: '15.0192, 80.08', campaign: 'INSP-2026-Q2', inspDate: '2026-06-01', notes: 'Surface crack. Photogrammetric survey recommended to assess depth.' }
 ];
 
-// Load from localStorage or use defaults
+// REUDE (platform org) only: load from localStorage or use the built-in demo fleet. Unchanged behaviour.
 function loadDB() {
   const stored = localStorage.getItem(DB_KEY);
   let db;
@@ -199,8 +234,105 @@ function loadDB() {
   saveDB(db);
   return db;
 }
+
 function saveDB(db) {
-  localStorage.setItem(DB_KEY, JSON.stringify(db));
+  if (isPlatformOrg()) {
+    localStorage.setItem(DB_KEY, JSON.stringify(db));
+    return;
+  }
+  writeOrgFleetCache(db);
+  queueOrgFleetSave(db);
+}
+
+// ── Other organizations: API-backed fleet, never the demo data ──
+const ORG_FLEET_SYNC = { readOnly: false, timer: 0, pending: null };
+
+function emptyFleetDb() {
+  return { turbines: [], defects: [], manualRecords: [], inspectionLogs: [] };
+}
+
+function normalizeFleetDb(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const list = (value) => (Array.isArray(value) ? value : []);
+  return {
+    ...raw,
+    turbines: list(raw.turbines),
+    defects: list(raw.defects),
+    manualRecords: list(raw.manualRecords),
+    inspectionLogs: list(raw.inspectionLogs)
+  };
+}
+
+function readOrgFleetCache() {
+  try { return normalizeFleetDb(JSON.parse(localStorage.getItem(orgScopedKey(DB_KEY)) || 'null')); }
+  catch (_) { return null; }
+}
+
+function writeOrgFleetCache(db) {
+  try { localStorage.setItem(orgScopedKey(DB_KEY), JSON.stringify(db)); }
+  catch (err) { console.warn('Could not cache fleet data in this browser:', err); }
+}
+
+/** Generic clean-up only. migrateFleetDb() is NOT used here: it rewrites turbine 1 with the Kayathar demo template. */
+function tidyOrgFleetDb(db) {
+  db.turbines.forEach(t => {
+    if (t.bladeLength == null && t.rotorDia) t.bladeLength = +(t.rotorDia / 2).toFixed(1);
+  });
+}
+
+function redirectToLogin() {
+  window.location.replace('auth.html');
+}
+
+/**
+ * Start from an empty fleet, load the org's saved fleet (GET /api/data/reude_fleet_db, JSON or null), then let
+ * inspections-view.js add/refresh the org's turbines and inspections from GET /api/turbines.
+ */
+async function loadOrgDB() {
+  let db = null;
+  try {
+    db = normalizeFleetDb(await window.CompliQApi.request(`/data/${DB_KEY}`));
+  } catch (err) {
+    if (err?.status === 401 || !window.CompliQApi.hasSession()) {
+      redirectToLogin();
+      return null;
+    }
+    console.error('Could not load fleet data:', err?.message || err);
+    db = readOrgFleetCache();
+    showToast(db ? 'Could not reach the server. Showing the copy saved in this browser.' : 'Could not load your fleet data from the server.', 'error');
+  }
+  db = db || emptyFleetDb();
+  try { await window.CompliQInspections?.mergeIntoFleet(db); }
+  catch (err) { console.error('Could not merge inspection turbines:', err?.message || err); }
+  tidyOrgFleetDb(db);
+  writeOrgFleetCache(db);
+  return db;
+}
+
+function queueOrgFleetSave(db) {
+  if (ORG_FLEET_SYNC.readOnly || !window.CompliQApi?.hasSession()) return;
+  ORG_FLEET_SYNC.pending = db;
+  clearTimeout(ORG_FLEET_SYNC.timer);
+  ORG_FLEET_SYNC.timer = setTimeout(flushOrgFleetSave, 400);
+}
+
+async function flushOrgFleetSave() {
+  const db = ORG_FLEET_SYNC.pending;
+  ORG_FLEET_SYNC.pending = null;
+  if (!db || ORG_FLEET_SYNC.readOnly) return;
+  try {
+    await window.CompliQApi.request(`/data/${DB_KEY}`, { method: 'PUT', body: JSON.stringify(db) });
+  } catch (err) {
+    if (err?.status === 403) {
+      // Read-only roles (e.g. Viewer) may look but not save; stay quiet and stop trying for this page load.
+      ORG_FLEET_SYNC.readOnly = true;
+      console.info('Fleet changes are not saved to the server: this role is read-only.');
+      return;
+    }
+    if (err?.status === 401) { redirectToLogin(); return; }
+    console.error('Could not save fleet data:', err?.message || err);
+    showToast(`Fleet changes could not be saved to the server: ${err?.message || 'unknown error'}`, 'error');
+  }
 }
 
 function turbineLabel(t) {
@@ -312,13 +444,18 @@ const PAGE_TITLES = {
   report: ['Report Viewer', 'CV inspection evidence & engineering assessment'],
   ingest: ['Ingest Data', 'Upload drone imagery, thermal scans & telemetry'],
   manual: ['Manual Entry', 'Record turbine data, defects & inspection events'],
-  analytics: ['Analytics', 'Fleet performance trends & defect analysis charts']
+  analytics: ['Analytics', 'Fleet performance trends & defect analysis charts'],
+  inspections: ['Inspections', 'Drone inspections published from CompliQ Inspection Studio: blade map, photos and findings']
 };
 
 function activateTab(tab) {
   const next = tab || 'analytics';
   const blocked = document.querySelector(`.nav-item[data-tab="${next}"]`);
   if (blocked && blocked.classList.contains('is-unavailable')) return;
+  if (!STATE.db?.turbines?.length && (next === 'asset' || next === 'report')) {
+    showToast('This organization has no turbines yet. Published inspections appear under Inspections.', 'error');
+    return;
+  }
   const leavingAsset = STATE.activeTab === 'asset' && next !== 'asset';
   if (leavingAsset) teardownAssetHeavyWork();
 
@@ -342,6 +479,7 @@ function activateTab(tab) {
     if (next === 'report') openReportForSelection();
     if (next === 'manual') populateManualSelects();
     if (next === 'ingest') populateIngestSelects();
+    if (next === 'inspections') window.CompliQInspections?.open();
   });
 }
 
@@ -362,9 +500,10 @@ function setupNav() {
 // ══════════════════════════════════════════════════
 function renderMetrics() {
   const db = STATE.db;
-  const avgHealth = db.turbines.reduce((s,t) => s + t.health, 0) / db.turbines.length;
+  const count = db.turbines.length;
+  const avgHealth = count ? db.turbines.reduce((s,t) => s + t.health, 0) / count : 0;
   const totalAnomalies = db.turbines.reduce((s,t) => s + t.anomalies, 0);
-  const avgCoverage = db.turbines.reduce((s,t) => s + t.inspCoverage, 0) / db.turbines.length;
+  const avgCoverage = count ? db.turbines.reduce((s,t) => s + t.inspCoverage, 0) / count : 0;
 
   animateNumber('m-health', avgHealth.toFixed(1) + '%');
   document.getElementById('m-health-sub').textContent = `${db.turbines.filter(t=>t.status==='normal').length} nominal, ${db.turbines.filter(t=>t.status!=='normal').length} flagged`;
@@ -593,6 +732,8 @@ function initFleetToolbar() {
 }
 
 function turbineHasAssetView(t) {
+  // The id/assetId shortcut points at REUDE's demo turbine; other orgs can open any of their own turbines.
+  if (!isPlatformOrg()) return !!t;
   return Number(t?.id) === 1 || t?.assetId === 'WTG-001';
 }
 
@@ -631,7 +772,9 @@ function renderFleetGrid() {
   grid.innerHTML = '';
   const turbines = filteredFleetTurbines();
   if (!turbines.length) {
-    grid.innerHTML = '<p class="fleet-empty">No turbines match these filters.</p>';
+    grid.innerHTML = STATE.db.turbines.length
+      ? '<p class="fleet-empty">No turbines match these filters.</p>'
+      : '<p class="fleet-empty">This organization has no turbine data yet. Turbines appear here when an inspection is published or a turbine is added.</p>';
     renderFleetMap();
     return;
   }
@@ -868,6 +1011,10 @@ function renderAssetList(filter = 'all') {
   if (filter === 'warn') turbines = turbines.filter(t => t.status !== 'normal');
   if (filter === 'ok') turbines = turbines.filter(t => t.status === 'normal');
   list.innerHTML = '';
+  if (!STATE.db.turbines.length) {
+    list.innerHTML = '<p class="fleet-empty">No asset records in this organization yet.</p>';
+    return;
+  }
   turbines.forEach(t => {
     const cls = t.status === 'critical' ? 'crit' : t.status === 'warning' ? 'warn' : 'good';
     const anomClass = t.anomalies >= 3 ? 'has-crit' : t.anomalies > 0 ? 'has-warn' : 'ok';
@@ -1247,7 +1394,7 @@ function applyOverviewSeverityTheme(cat) {
 }
 
 function anomalyBoxes() {
-  try { return JSON.parse(localStorage.getItem(ANOMALY_BOX_KEY) || '{}'); }
+  try { return JSON.parse(localStorage.getItem(orgScopedKey(ANOMALY_BOX_KEY)) || '{}'); }
   catch { return {}; }
 }
 
@@ -1268,7 +1415,7 @@ function pruneEmptyAnomalyDrafts(exceptId) {
 }
 
 function writeAnomalyBoxes(map) {
-  localStorage.setItem(ANOMALY_BOX_KEY, JSON.stringify(map));
+  localStorage.setItem(orgScopedKey(ANOMALY_BOX_KEY), JSON.stringify(map));
 }
 
 function defectFamily(row) {
@@ -3912,6 +4059,8 @@ function bindMeasureAndShare() {
 }
 
 function isG97Turbine(turbine) {
+  // The G97 photo set / CSV findings are REUDE's Kayathar demo; another org's 'WTG-001' must never match.
+  if (!isPlatformOrg()) return false;
   return /g97/i.test(`${turbine?.model || ''} ${turbine?.name || ''}`) || turbine?.assetId === 'WTG-001';
 }
 
@@ -4029,6 +4178,11 @@ const STATIC_INSPECTION_REPORT_URL = 'reports/Gamesa_2MW_Wind_Turbine_Inspection
 
 function inspectionReportDownloadName() {
   const turbine = STATE.db?.turbines?.find(t => t.id === STATE.selectedTurbineId) || STATE.db?.turbines?.[0];
+  if (!isPlatformOrg()) {
+    const site = String(turbine?.site || 'Site').replace(/[^\w\-]+/g, '_');
+    const asset = String(turbine?.assetId || 'Turbine').replace(/[^\w\-]+/g, '_');
+    return `CompliQ_${site}_Inspection_Report_${asset}_${new Date().toISOString().slice(0, 10)}.pdf`;
+  }
   const site = String(turbine?.site || 'Kayathar').replace(/[^\w\-]+/g, '_');
   const asset = String(turbine?.assetId || 'Gamesa_G97').replace(/[^\w\-]+/g, '_');
   const date = new Date().toISOString().slice(0, 10);
@@ -4036,6 +4190,10 @@ function inspectionReportDownloadName() {
 }
 
 async function downloadStaticInspectionReport() {
+  if (!isPlatformOrg()) {
+    showToast('No static inspection report for this organization. Use the Report page to generate one.', 'error');
+    return;
+  }
   const filename = inspectionReportDownloadName();
   showToast('Preparing Gamesa G97 inspection report…', 'success');
   try {
@@ -4283,7 +4441,7 @@ function storeFileToAsset(file) {
   // Store file metadata and blob reference for ingestion
   const FILES_KEY = 'compliq_ingest_files';
   const UPLOADS_REAL_KEY = 'compliq_uploads_real'; // New: track real uploads
-  let storedFiles = JSON.parse(localStorage.getItem(FILES_KEY) || '[]');
+  let storedFiles = JSON.parse(localStorage.getItem(orgScopedKey(FILES_KEY)) || '[]');
   let realUploads = JSON.parse(localStorage.getItem(UPLOADS_REAL_KEY) || '[]');
   
   // Get current logged-in user
@@ -4305,7 +4463,7 @@ function storeFileToAsset(file) {
   };
   
   storedFiles.push(fileEntry);
-  localStorage.setItem(FILES_KEY, JSON.stringify(storedFiles));
+  localStorage.setItem(orgScopedKey(FILES_KEY), JSON.stringify(storedFiles));
   
   // NEW: Track real upload for admin panel
   if (sess && sess.email) {
@@ -4595,7 +4753,8 @@ function getChartTheme() {
 function getAnalyticsDefects() {
   const base = Array.isArray(STATE.db?.defects) ? STATE.db.defects.slice() : [];
   const extra = [];
-  if (Array.isArray(BLADE_POC?.annotations) && BLADE_POC.annotations.length) {
+  // POC annotations are REUDE demo findings pinned to assetId 1; never attach them to another org's turbine 1.
+  if (isPlatformOrg() && Array.isArray(BLADE_POC?.annotations) && BLADE_POC.annotations.length) {
     BLADE_POC.annotations.forEach((a, i) => {
       const cls = a.defect_class || a.type || 'Other';
       // Normalize annotation classes into fleet-facing types
@@ -5077,6 +5236,7 @@ function addMQTTLog(customData) {
 // ══════════════════════════════════════════════════
 // 14. NOTIFICATIONS
 // ══════════════════════════════════════════════════
+// Demo alerts about REUDE's sample turbines; other orgs start with none (cleared in initApp).
 let NOTIFICATIONS = [
   { msg: 'WTG-003: Lightning strike detected — SEV 5 CRITICAL', type: 'crit', time: '09:12 AM' },
   { msg: 'WTG-002: Delamination confirmed — dispatch advisory issued', type: 'warn', time: '08:44 AM' },
@@ -5433,6 +5593,8 @@ function g97NamedStation(base, bladeNum, surface, n) {
 }
 
 function g97StationCandidates(blade, surface, index) {
+  // Static Kayathar G97 photos (INPUT/… and the public R2 bucket) are REUDE demo data only.
+  if (!isPlatformOrg()) return [];
   const folder = G97_FOLDERS[blade]?.[surface];
   if (!folder) return [];
   const n = String(index).padStart(2, '0');
@@ -5539,6 +5701,12 @@ function aggregateFindings(rows) {
 async function loadBladeFindings() {
   if (BLADE_FINDINGS.ready) return BLADE_FINDINGS.rows;
   if (BLADE_FINDINGS.loading) return BLADE_FINDINGS.loading;
+  if (!isPlatformOrg()) {
+    // The findings CSVs describe REUDE's Kayathar G97 demo turbine.
+    BLADE_FINDINGS.rows = [];
+    BLADE_FINDINGS.ready = true;
+    return BLADE_FINDINGS.rows;
+  }
   BLADE_FINDINGS.loading = (async () => {
     const rows = [];
     for (const src of FINDING_SOURCES) {
@@ -5618,12 +5786,12 @@ const REPORT_COLUMNS = [
 ];
 
 function defectOverrides() {
-  try { return JSON.parse(localStorage.getItem('compliq_defect_overrides') || '{}'); }
+  try { return JSON.parse(localStorage.getItem(orgScopedKey('compliq_defect_overrides')) || '{}'); }
   catch { return {}; }
 }
 
 function writeDefectOverrides(map) {
-  localStorage.setItem('compliq_defect_overrides', JSON.stringify(map));
+  localStorage.setItem(orgScopedKey('compliq_defect_overrides'), JSON.stringify(map));
 }
 
 function visibleReportColumns() {
@@ -5940,6 +6108,8 @@ function applyReportDefect() {
 
 function openReportForSelection() {
   const picker = document.getElementById('report-turbine');
+  // An org that started empty and then added its first turbine binds the picker on first use.
+  if (picker && !picker.dataset.bound && !isPlatformOrg() && STATE.db?.turbines?.length) initReportPicker();
   if (!picker?.dataset.bound) {
     if (STATE.activeDefect) renderReport();
     return;
@@ -6208,7 +6378,7 @@ function buildPocPoints(turbine) {
     for (let i = 1; i <= 20; i++) {
       const metres = +pointMetres(i, span).toFixed(2);
       const pctVal = Math.round((metres / span) * 100);
-      const legacy = blade === 'A' && surface === 'PS' ? POC_STATION_MEDIA[i] : null;
+      const legacy = isPlatformOrg() && blade === 'A' && surface === 'PS' ? POC_STATION_MEDIA[i] : null;
       const stationFindings = findingsForStation(blade, surface, i);
       const marked = dotFinding(stationFindings);
       const worst = worstFinding(stationFindings);
@@ -6265,6 +6435,12 @@ function defectSizeFromBbox(bbox) {
 
 async function loadBladePocAnnotations() {
   if (BLADE_POC.ready) return BLADE_POC.annotations;
+  if (!isPlatformOrg()) {
+    // 'Annotated Images/' is REUDE's Blade 5297 demo set.
+    BLADE_POC.annotations = [];
+    BLADE_POC.ready = true;
+    return BLADE_POC.annotations;
+  }
   try {
     const res = await fetch('Annotated%20Images/defect_annotations.json');
     if (!res.ok) throw new Error('Failed to load annotations');
@@ -6280,6 +6456,12 @@ async function loadBladePocAnnotations() {
 async function loadStationBoxes() {
   if (STATION_BOXES.ready) return STATION_BOXES.byKey;
   if (STATION_BOXES.loading) return STATION_BOXES.loading;
+  if (!isPlatformOrg()) {
+    // station_boxes.json holds the bounding boxes for REUDE's demo G97 photos.
+    STATION_BOXES.byKey = {};
+    STATION_BOXES.ready = true;
+    return STATION_BOXES.byKey;
+  }
   STATION_BOXES.loading = (async () => {
     try {
       const res = await fetch('station_boxes.json?v=defectHit1');
@@ -6493,7 +6675,7 @@ async function renderBladeAPocProfile(epoch = STATE.assetEpoch) {
 
   container.innerHTML = `
     <div class="asset-bp-wrap">
-      <div class="asset-bp-meta">Gamesa G97 2 MW · <strong>${span} m</strong> · ${escHtml(bladeDisplayName(activeBladeLetter()))} · P1 root/hub → P20 tip · SS / LE / PS / TE</div>
+      <div class="asset-bp-meta">${isPlatformOrg() ? 'Gamesa G97 2 MW' : escHtml([turbine?.manufacturer, turbine?.model].filter(Boolean).join(' ') || turbine?.assetId || 'Turbine')} · <strong>${span} m</strong> · ${escHtml(bladeDisplayName(activeBladeLetter()))} · P1 root/hub → P20 tip · SS / LE / PS / TE</div>
       <div class="asset-bp-profile" id="asset-bp-profile">
         <div class="asset-bp-stage">
           ${bladeProfileSvgMarkup(span, points, turbine)}
@@ -7057,8 +7239,18 @@ function fitAnnotatedImage() {
 // ══════════════════════════════════════════════════
 // 19. MAIN INIT
 // ══════════════════════════════════════════════════
-function initApp() {
-  STATE.db = loadDB();
+async function initApp() {
+  if (isPlatformOrg()) {
+    STATE.db = loadDB();
+  } else {
+    // Render nothing until this org's own fleet has arrived, so the demo fleet can never flash up.
+    STATE.db = await loadOrgDB();
+    if (!STATE.db) return;   // redirected to sign in
+    NOTIFICATIONS = [];
+    STATE.selectedTurbineId = STATE.db.turbines[0]?.id ?? null;
+    const inspectionsNav = document.querySelector('.nav-item[data-tab="inspections"]');
+    if (inspectionsNav) inspectionsNav.style.display = '';
+  }
   initFleetToolbar();
   initBgCanvas();
   setupNav();
@@ -7081,10 +7273,12 @@ function initApp() {
 
   // Start MQTT simulation
   loadBladeFindings().then(() => {
+    if (!STATE.db.turbines.length) return;   // empty org: the Report tab stays closed until a turbine exists
     initReportPicker();
     applyShareHash();
   });
-  setInterval(() => {
+  // Simulated telemetry belongs to the REUDE demo fleet; other orgs only show recorded values.
+  if (isPlatformOrg()) setInterval(() => {
     // Randomly fluctuate wind speeds
     STATE.db.turbines.forEach(t => {
       t.windSpeed = Math.max(5, Math.min(20, t.windSpeed + (Math.random() - 0.5) * 0.5));
