@@ -36,6 +36,25 @@ const RG_CAT_NAMES = { 1: 'Cosmetic', 2: 'Minor', 3: 'Moderate', 4: 'Serious', 5
 
 /* ── small helpers ─────────────────────────────────────────────── */
 
+/*
+ * REUDE (platform org) keeps its Gamesa master-report cover page and report number. Other organizations get
+ * the generated pages only (no static demo PDF) and a report number built from their own turbine and date.
+ */
+function rgIsPlatformOrg() {
+  return typeof isPlatformOrg === 'function' ? isPlatformOrg() : true;
+}
+
+function rgCoverPages() {
+  return rgIsPlatformOrg() ? 1 : 0;
+}
+
+function rgReportNo() {
+  if (rgIsPlatformOrg()) return RG.REPORT_NO;
+  const turbine = STATE.db?.turbines?.find(t => t.id === reportTurbineId()) || selectedTurbine();
+  const asset = String(turbine?.assetId || 'WTG').replace(/[^\w-]+/g, '_');
+  return `CQ_WT_IR_${asset}_${new Date().toISOString().slice(0, 10).replace(/-/g, '')}`;
+}
+
 function rgText(value) {
   return String(value ?? '')
     .replace(/[→⟶➜]/g, '->')
@@ -414,9 +433,9 @@ function rgStampPages(doc, logo, totalPages) {
     doc.text('INSPECTION REPORT', RG.PAGE_W / 2, 42, { align: 'center' });
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(9.5);
-    doc.text(RG.REPORT_NO, RG.PAGE_W / 2, 55, { align: 'center' });
+    doc.text(rgReportNo(), RG.PAGE_W / 2, 55, { align: 'center' });
     const right = RG.PAGE_W - RG.RIGHT;
-    const pageNo = i + 1;
+    const pageNo = i + rgCoverPages();
     doc.setFontSize(9);
     doc.setFont('helvetica', 'bold');
     const wTail = doc.getTextWidth(String(totalPages));
@@ -480,7 +499,7 @@ function rgDetailsPage(L, sel, rows, stations) {
   doc.text('Inspection Report: ', RG.LEFT, L.y + 14);
   const w = doc.getTextWidth('Inspection Report: ');
   doc.setFont('helvetica', 'normal');
-  doc.text(RG.REPORT_NO, RG.LEFT + w, L.y + 14);
+  doc.text(rgReportNo(), RG.LEFT + w, L.y + 14);
   L.y += 30;
   const serials = ['A', 'B', 'C'].map(b => bladeSerial(b, t)).filter(Boolean).join(', ');
   L.table(
@@ -845,12 +864,13 @@ async function generatePDFReport() {
     rgTocPage(doc, L.toc, tocPage);
 
     const generatedPages = doc.internal.getNumberOfPages();
-    rgStampPages(doc, logo, generatedPages + 1);
+    rgStampPages(doc, logo, generatedPages + rgCoverPages());
 
-    progress('Adding cover page…');
+    // The cover page comes from REUDE's static Gamesa demo report, so only the platform org gets it.
+    if (rgIsPlatformOrg()) progress('Adding cover page…');
     const generated = doc.output('arraybuffer');
     let bytes = generated;
-    try {
+    if (rgIsPlatformOrg()) try {
       const { PDFDocument } = await rgLoadScript(RG.PDFLIB_URLS);
       const masterRes = await fetch(encodeURI(RG.MASTER_URL));
       if (!masterRes.ok) throw new Error('Master report HTTP ' + masterRes.status);
@@ -860,7 +880,7 @@ async function generatePDFReport() {
       const [cover] = await out.copyPages(master, [0]);
       out.addPage(cover);
       (await out.copyPages(gen, gen.getPageIndices())).forEach(p => out.addPage(p));
-      out.setTitle(`Inspection Report ${RG.REPORT_NO} – ${bladeDisplayName(sel.blade, sel.turbine)}`);
+      out.setTitle(`Inspection Report ${rgReportNo()} – ${bladeDisplayName(sel.blade, sel.turbine)}`);
       out.setAuthor('REUDE Technologies – CompliQ');
       bytes = await out.save();
     } catch (err) {
@@ -878,7 +898,7 @@ async function generatePDFReport() {
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(href), 4000);
-    showToast(`Report generated: ${rows.length} finding(s), ${generatedPages + 1} pages`, 'success');
+    showToast(`Report generated: ${rows.length} finding(s), ${generatedPages + rgCoverPages()} pages`, 'success');
   } catch (err) {
     console.error(err);
     showToast('Could not generate the report: ' + (err?.message || err), 'error');

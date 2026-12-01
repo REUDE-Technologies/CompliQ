@@ -18,7 +18,9 @@
       if (response.status === 403 && payload.code === 'PASSWORD_CHANGE_REQUIRED' && !/account(\.html)?$/.test(location.pathname)) {
         location.href = 'account.html';
       }
-      throw new Error(payload.error || `API request failed (${response.status}).`);
+      const error = new Error(payload.error || `API request failed (${response.status}).`);
+      error.status = response.status;
+      throw error;
     }
     return payload;
   }
