@@ -169,6 +169,16 @@ async function rgStationPhoto(blade, side, index) {
       return { bmp, url, preAnnotated: /_annotated\./i.test(url) };
     } catch (_) { /* try the next file name */ }
   }
+  // Other orgs: the station photo comes from the API; retry it with the Bearer token if the direct fetch failed.
+  if (!rgIsPlatformOrg()) {
+    const pointId = orgStationPointId(blade, side, index);
+    if (pointId != null) {
+      try {
+        const url = await orgStationBlobUrl(pointId);
+        return { bmp: await rgFetchBitmap(url), url, preAnnotated: false };
+      } catch (_) { /* no photo for this station */ }
+    }
+  }
   return null;
 }
 
@@ -796,6 +806,8 @@ async function generatePDFReport() {
     await Promise.all([loadBladeFindings(), loadStationBoxes()]);
     const sel = rgSelection();
     if (!sel.turbine) throw new Error('No turbine selected');
+    // Other orgs: the findings/boxes/photos must be the report turbine's own inspection.
+    if (!rgIsPlatformOrg()) await activateOrgTurbine(sel.turbine.id);
     const rows = rgFindings(sel);
     const g97 = isG97Turbine(sel.turbine);
 
