@@ -306,6 +306,7 @@ async function loadOrgDB() {
   catch (err) { console.error('Could not merge inspection turbines:', err?.message || err); }
   tidyOrgFleetDb(db);
   writeOrgFleetCache(db);
+  await loadOrgAnalytics(db);
   return db;
 }
 
@@ -333,6 +334,226 @@ async function flushOrgFleetSave() {
     console.error('Could not save fleet data:', err?.message || err);
     showToast(`Fleet changes could not be saved to the server: ${err?.message || 'unknown error'}`, 'error');
   }
+}
+
+// ── Other organizations: inspection data for the Asset / Report / PDF / Analytics screens ──
+// Those screens read BLADE_FINDINGS.rows, STATION_BOXES.byKey and station photo URLs. For REUDE these come from the
+// static Kayathar G97 files. For other orgs they are filled from the selected turbine's latest published inspection
+// (GET /api/inspections/:id/points), and photos come from GET /api/points/:id/image.
+const ORG_INSP = {
+  classes: null,              // class code -> label (GET /api/classes)
+  byTurbine: new Map(),       // fleet turbine id -> { inspection, rows, boxesByKey, pointIdByKey }
+  loading: new Map(),
+  images: new Map(),          // point id -> blob: URL (Bearer fallback when the session cookie is not sent)
+  imageLoads: new Map(),
+  activeId: undefined,        // fleet turbine id whose data is currently in BLADE_FINDINGS / STATION_BOXES
+  ticket: 0,
+  analytics: []               // latest published findings per turbine, in the analytics defect shape
+};
+const API_BLADE_LETTER = { 1: 'A', 2: 'B', 3: 'C' };
+
+function orgApiBase() {
+  return String(window.COMPLIQ_API_BASE_URL || '').replace(/\/$/, '');
+}
+
+function orgPointImageUrl(pointId) {
+  return `${orgApiBase()}/api/points/${encodeURIComponent(pointId)}/image`;
+}
+
+async function orgClassLabels() {
+  if (ORG_INSP.classes) return ORG_INSP.classes;
+  try {
+    const res = await window.CompliQApi.request('/classes');
+    ORG_INSP.classes = Object.fromEntries((res.classes || []).map(c => [c.code, c.label || c.code]));
+  } catch (_) {
+    return {};   // labels fall back to class codes; retried next time
+  }
+  return ORG_INSP.classes;
+}
+
+/** Turn GET /api/inspections/:id/points into the dashboard's finding rows, station boxes and photo ids. */
+function orgInspectionData(raw, labels) {
+  const rows = [];
+  const boxesByKey = {};
+  const pointIdByKey = {};
+  const points = new Map();
+  (raw?.points || []).forEach(p => {
+    if ((p.component || 'blade') !== 'blade') return;
+    const blade = API_BLADE_LETTER[p.blade];
+    const index = Number(p.point);
+    if (!blade || !p.side || !index) return;
+    const key = `${blade}-${p.side}-${index}`;
+    points.set(p.id, { blade, surface: p.side, index, key });
+    if (p.status === 'inspected') pointIdByKey[key] = p.id;
+  });
+  (raw?.detections || []).forEach(d => {
+    const p = points.get(d.point_id);
+    if (!p || d.review_status === 'rejected') return;
+    const cat = Math.min(5, Math.max(1, Number(d.severity ?? d.severity_suggested) || 1));
+    const label = labels[d.class] || d.class || 'Finding';
+    const id = String(d.id);
+    rows.push({
+      id, code: d.class, blade: p.blade, surface: p.surface, index: p.index, finding: label, cat, count: 1,
+      verify: d.review_status === 'pending', color: FINDING_COLOR[cat] || FINDING_COLOR[2], rank: cat,
+      confidence: d.confidence, lengthMm: d.length_mm, widthMm: d.width_mm, trend: d.trend, reviewStatus: d.review_status
+    });
+    const [x1, y1, x2, y2] = [d.x_min, d.y_min, d.x_max, d.y_max].map(Number);
+    if ([x1, y1, x2, y2].every(Number.isFinite)) {
+      (boxesByKey[p.key] = boxesByKey[p.key] || []).push({
+        code: d.class, label, cat, findingId: id,
+        bbox_norm: [x1, y1, x2, y2],
+        poly: [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+      });
+    }
+  });
+  rows.sort(compareFindings);
+  return { inspection: raw?.inspection || {}, rows, boxesByKey, pointIdByKey };
+}
+
+function orgTurbineById(id) {
+  const list = STATE.db?.turbines || [];
+  return list.find(t => String(t.id) === String(id)) || list[0] || null;
+}
+
+async function loadOrgTurbineInspection(turbine) {
+  const inspectionId = turbine?.latestInspectionId;
+  if (!inspectionId || !window.CompliQApi?.hasSession()) return null;
+  const key = String(turbine.id);
+  if (ORG_INSP.byTurbine.has(key)) return ORG_INSP.byTurbine.get(key);
+  if (ORG_INSP.loading.has(key)) return ORG_INSP.loading.get(key);
+  const job = (async () => {
+    try {
+      const [raw, labels] = await Promise.all([
+        window.CompliQApi.request(`/inspections/${encodeURIComponent(inspectionId)}/points`),
+        orgClassLabels()
+      ]);
+      const data = orgInspectionData(raw, labels);
+      ORG_INSP.byTurbine.set(key, data);
+      return data;
+    } catch (err) {
+      if (err?.status === 401) redirectToLogin();
+      console.error('Could not load the inspection for', turbine.assetId, err?.message || err);
+      return null;   // not cached, so it is retried next time
+    } finally {
+      ORG_INSP.loading.delete(key);
+    }
+  })();
+  ORG_INSP.loading.set(key, job);
+  return job;
+}
+
+/** Put one turbine's inspection into BLADE_FINDINGS / STATION_BOXES (the stores the Asset and Report screens read). */
+async function activateOrgTurbine(id) {
+  const turbine = orgTurbineById(id);
+  const ticket = ++ORG_INSP.ticket;
+  const data = turbine ? await loadOrgTurbineInspection(turbine) : null;
+  if (ticket !== ORG_INSP.ticket) return data;   // a newer selection won
+  ORG_INSP.activeId = turbine ? String(turbine.id) : null;
+  BLADE_FINDINGS.rows = data?.rows || [];
+  BLADE_FINDINGS.ready = true;
+  STATION_BOXES.byKey = data?.boxesByKey || {};
+  STATION_BOXES.ready = true;
+  return data;
+}
+
+/** Runs `render` once the turbine's inspection is active. Returns true when it already is (caller carries on). */
+function whenOrgTurbineActive(id, render) {
+  if (isPlatformOrg()) return true;
+  const turbine = orgTurbineById(id);
+  const key = turbine ? String(turbine.id) : null;
+  if (!key || ORG_INSP.activeId === key) return true;
+  activateOrgTurbine(key).then(() => { if (ORG_INSP.activeId === key) render(); });
+  return false;
+}
+
+/** The turbine whose findings the current screen shows. */
+function orgCurrentTurbineId() {
+  return STATE.activeTab === 'report' ? reportTurbineId() : STATE.selectedTurbineId;
+}
+
+/** Make sure BLADE_FINDINGS / STATION_BOXES hold the current screen's turbine. */
+async function ensureOrgCurrentTurbine() {
+  const id = orgCurrentTurbineId();
+  const key = String(orgTurbineById(id)?.id ?? '');
+  if (ORG_INSP.activeId !== key || !BLADE_FINDINGS.ready) await activateOrgTurbine(id);
+}
+
+function orgActiveInspection() {
+  return ORG_INSP.byTurbine.get(ORG_INSP.activeId)?.inspection || null;
+}
+
+function orgStationPointId(blade, surface, index) {
+  const data = ORG_INSP.byTurbine.get(ORG_INSP.activeId);
+  return data?.pointIdByKey[`${blade}-${surface}-${Number(index)}`] ?? null;
+}
+
+/** Photo URLs for a station of the active turbine (same contract as the REUDE static-file candidates). */
+function orgStationCandidates(blade, surface, index) {
+  const pointId = orgStationPointId(blade, surface, index);
+  if (pointId == null) return [];
+  const blob = ORG_INSP.images.get(String(pointId));
+  return blob ? [blob] : [orgPointImageUrl(pointId)];
+}
+
+/** Fetch a photo with the Bearer token (works even when the session cookie is not sent) and cache it as a blob: URL. */
+function orgStationBlobUrl(pointId) {
+  const key = String(pointId);
+  if (ORG_INSP.images.has(key)) return Promise.resolve(ORG_INSP.images.get(key));
+  if (ORG_INSP.imageLoads.has(key)) return ORG_INSP.imageLoads.get(key);
+  const token = sessionStorage.getItem(window.CompliQApi?.tokenKey || 'compliq_api_token');
+  const job = fetch(orgPointImageUrl(key), {
+    headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), 'X-Requested-With': 'compliq' },
+    credentials: 'same-origin'
+  }).then(async res => {
+    if (!res.ok) throw new Error(res.status === 404 ? 'Photo not found' : `Photo could not load (${res.status})`);
+    const url = URL.createObjectURL(await res.blob());
+    ORG_INSP.images.set(key, url);
+    return url;
+  }).finally(() => ORG_INSP.imageLoads.delete(key));
+  ORG_INSP.imageLoads.set(key, job);
+  return job;
+}
+
+/**
+ * When an <img> could not load an API photo URL directly, retry it once through the Bearer fetch.
+ * Returns true when a retry was started (the img's own onerror/onload handle the outcome).
+ */
+function orgImageFallback(img, failedUrl, onFail) {
+  const m = String(failedUrl || '').match(/\/api\/points\/([^/]+)\/image$/);
+  if (!img || !m || img.dataset.orgPhotoRetry === m[1]) return false;
+  img.dataset.orgPhotoRetry = m[1];
+  orgStationBlobUrl(decodeURIComponent(m[1]))
+    .then(url => { if (img.isConnected && img.dataset.orgPhotoRetry === m[1]) img.src = url; })
+    .catch(() => { if (img.dataset.orgPhotoRetry === m[1] && onFail) onFail(); });
+  return true;
+}
+
+/** Latest published findings per turbine (GET /api/analytics/anomalies) for the Analytics charts. */
+async function loadOrgAnalytics(db) {
+  ORG_INSP.analytics = [];
+  if (!db.turbines.length || !window.CompliQApi?.hasSession()) return;
+  try {
+    const [res, labels] = await Promise.all([window.CompliQApi.request('/analytics/anomalies'), orgClassLabels()]);
+    ORG_INSP.analytics = (res.defects || []).map(d => {
+      const turbine = db.turbines.find(t => t.dbId === d.turbineId)
+        || db.turbines.find(t => String(t.assetId || '').toUpperCase() === String(d.assetCode || '').toUpperCase());
+      if (!turbine) return null;
+      return {
+        id: `INSP-${d.id}`, assetId: turbine.id, type: labels[d.type] || d.type || 'Other',
+        severity: Math.min(5, Math.max(1, Number(d.severity) || 1)),
+        inspDate: String(d.inspDate || '').slice(0, 10), status: d.status || 'pending', source: 'inspection'
+      };
+    }).filter(Boolean);
+  } catch (err) {
+    console.error('Could not load inspection analytics:', err?.message || err);
+  }
+}
+
+// ── Inspections tab: REUDE platform admin only ──
+function canSeeInspectionsTab() {
+  let user = null;
+  try { user = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null'); } catch (_) { user = null; }
+  return user?.globalAdmin === true && !!window.CompliQApi?.hasSession();
 }
 
 function turbineLabel(t) {
@@ -452,6 +673,7 @@ function activateTab(tab) {
   const next = tab || 'analytics';
   const blocked = document.querySelector(`.nav-item[data-tab="${next}"]`);
   if (blocked && blocked.classList.contains('is-unavailable')) return;
+  if (next === 'inspections' && !canSeeInspectionsTab()) return;
   if (!STATE.db?.turbines?.length && (next === 'asset' || next === 'report')) {
     showToast('This organization has no turbines yet. Published inspections appear under Inspections.', 'error');
     return;
@@ -1072,6 +1294,8 @@ function openAssetOverview() {
 
 function renderAssetView() {
   if (STATE.activeTab !== 'asset') return;
+  // Other orgs: load the selected turbine's inspection first, then render once.
+  if (!whenOrgTurbineActive(STATE.selectedTurbineId, renderAssetView)) return;
   const epoch = bumpAssetEpoch();
   populateTurbineSelector();
   const t = STATE.db.turbines.find(x => x.id === STATE.selectedTurbineId) || STATE.db.turbines[0];
@@ -3132,7 +3356,7 @@ function renderDefectsTable(turbine) {
         const onStation = d.surface === pt.surface && d.index === pt.pointIndex;
         const isSel = STATE.pocSelectedDefectId ? STATE.pocSelectedDefectId === d.id : onStation;
         const point = 'P' + String(d.index).padStart(2, '0');
-        const code = findingCode(d) || point;
+        const code = findingCode(d) || d.code || point;
         const typeName = String(d.finding || '').replace(/^(C\d+|H\d+|D\d+)\s+/i, '');
         return `
         <tr class="defect-row ${d.cat >= DOT_MIN_CAT ? 'is-critical' : ''} ${isSel ? 'is-selected' : ''}"
@@ -3443,7 +3667,7 @@ function rebuildReportSlides(blade, sides, prefer) {
       const key = `${side}-${index}`;
       if (seen.has(key)) continue;
       const row = findingByStation.get(key);
-      const known = !G97_MISSING.has(`${blade}-${side}-${index}`);
+      const known = !isPlatformOrg() || !G97_MISSING.has(`${blade}-${side}-${index}`);
       if ((!known && !row) || (reportFilterIsActive() && !row)) continue;
       const candidates = reportStationCandidates(blade, side, index);
       if (!candidates.length && !(prefer?.candidates?.length && prefer.side === side && Number(prefer.index) === index)) continue;
@@ -4060,7 +4284,8 @@ function bindMeasureAndShare() {
 
 function isG97Turbine(turbine) {
   // The G97 photo set / CSV findings are REUDE's Kayathar demo; another org's 'WTG-001' must never match.
-  if (!isPlatformOrg()) return false;
+  // Other orgs get the same station-photo screens for any turbine with a published inspection (API data).
+  if (!isPlatformOrg()) return !!turbine?.latestInspectionId;
   return /g97/i.test(`${turbine?.model || ''} ${turbine?.name || ''}`) || turbine?.assetId === 'WTG-001';
 }
 
@@ -4780,6 +5005,8 @@ function getAnalyticsDefects() {
       });
     });
   }
+  // Other orgs: findings from their latest published inspections (GET /api/analytics/anomalies).
+  if (!isPlatformOrg()) extra.push(...ORG_INSP.analytics);
   return base.concat(extra);
 }
 
@@ -5578,6 +5805,12 @@ function useFirstExistingImage(img, candidates, onMiss) {
     if (!img.isConnected || epoch !== STATE.assetEpoch) return;
     if (index >= candidates.length) {
       img.onerror = null;
+      // Other orgs: an API photo the browser could not load directly is retried once with the Bearer token.
+      const miss = () => { if (img.isConnected && epoch === STATE.assetEpoch && onMiss) onMiss(); };
+      if (orgImageFallback(img, candidates[candidates.length - 1], miss)) {
+        img.onerror = () => { img.onerror = null; miss(); };
+        return;
+      }
       if (onMiss) onMiss();
       return;
     }
@@ -5594,7 +5827,8 @@ function g97NamedStation(base, bladeNum, surface, n) {
 
 function g97StationCandidates(blade, surface, index) {
   // Static Kayathar G97 photos (INPUT/… and the public R2 bucket) are REUDE demo data only.
-  if (!isPlatformOrg()) return [];
+  // Other orgs: the active turbine's inspection photo from the API.
+  if (!isPlatformOrg()) return orgStationCandidates(blade, surface, index);
   const folder = G97_FOLDERS[blade]?.[surface];
   if (!folder) return [];
   const n = String(index).padStart(2, '0');
@@ -5699,14 +5933,13 @@ function aggregateFindings(rows) {
 }
 
 async function loadBladeFindings() {
-  if (BLADE_FINDINGS.ready) return BLADE_FINDINGS.rows;
-  if (BLADE_FINDINGS.loading) return BLADE_FINDINGS.loading;
   if (!isPlatformOrg()) {
-    // The findings CSVs describe REUDE's Kayathar G97 demo turbine.
-    BLADE_FINDINGS.rows = [];
-    BLADE_FINDINGS.ready = true;
+    // The findings CSVs describe REUDE's Kayathar G97 demo turbine; other orgs use the current turbine's inspection.
+    await ensureOrgCurrentTurbine();
     return BLADE_FINDINGS.rows;
   }
+  if (BLADE_FINDINGS.ready) return BLADE_FINDINGS.rows;
+  if (BLADE_FINDINGS.loading) return BLADE_FINDINGS.loading;
   BLADE_FINDINGS.loading = (async () => {
     const rows = [];
     for (const src of FINDING_SOURCES) {
@@ -5971,10 +6204,10 @@ function openFindingDetails() {
     status: 'Open',
     priority: findingPriority(view),
     method: 'Station inspection',
-    inspDate: 'Kayathar Gamesa G97',
+    inspDate: isPlatformOrg() ? 'Kayathar Gamesa G97' : String(orgActiveInspection()?.inspection_date || '').slice(0, 10) || '—',
     notes: `Recorded finding: ${raw.finding}. Shown name: ${view.finding}. Category CAT ${view.cat}.`,
     action: view.cat >= DOT_MIN_CAT ? 'Confirm the category and include this station in the repair scope.' : 'Log the finding and monitor at the next inspection.',
-    campaign: 'Kayathar G97',
+    campaign: isPlatformOrg() ? 'Kayathar G97' : (orgActiveInspection()?.id || turbine?.campaign || '—'),
     gps: turbine?.gps ? `${turbine.gps.lat}°N, ${turbine.gps.lng}°E` : '',
     findingId: raw.id,
     fromFinding: true,
@@ -6108,6 +6341,8 @@ function applyReportDefect() {
 
 function openReportForSelection() {
   const picker = document.getElementById('report-turbine');
+  // Other orgs: load the report turbine's inspection first, then come back here once.
+  if (!whenOrgTurbineActive(reportTurbineId(), openReportForSelection)) return;
   // An org that started empty and then added its first turbine binds the picker on first use.
   if (picker && !picker.dataset.bound && !isPlatformOrg() && STATE.db?.turbines?.length) initReportPicker();
   if (!picker?.dataset.bound) {
@@ -6115,6 +6350,11 @@ function openReportForSelection() {
     return;
   }
   const blade = document.getElementById('report-blade')?.value || STATE.selectedBlade || 'A';
+  if (!isPlatformOrg() && !STATE.activeDefect) {
+    // Open on a side of this blade that has findings in the org's inspection (default PS may have none).
+    const sides = selectedReportSides();
+    if (!sides.some(side => findingsForBlade(blade).some(row => row.surface === side))) setReportSide(sideWithFindings(blade, sides[0]));
+  }
   const defectBlade = STATE.activeDefect?.blade;
   if (STATE.activeDefect && (!defectBlade || defectBlade === blade)) renderReport();
   else applyReportDefect();
@@ -6170,6 +6410,8 @@ function initReportPicker() {
   fillReportDefects(STATE.activeDefect?.findingId || STATE.activeDefect?.id);
   const onFilter = (keepSide) => {
     if (reportPickerLock) return;
+    // Other orgs: switching turbine loads that turbine's inspection before the lists are rebuilt.
+    if (!whenOrgTurbineActive(reportTurbineId(), () => onFilter(keepSide))) return;
     STATE.selectedTurbineId = reportTurbineId();
     refreshBladeMenus(STATE.db?.turbines?.find(item => item.id === STATE.selectedTurbineId));
     const blade = bladeSel?.value || STATE.selectedBlade || 'A';
@@ -6454,14 +6696,13 @@ async function loadBladePocAnnotations() {
 }
 
 async function loadStationBoxes() {
-  if (STATION_BOXES.ready) return STATION_BOXES.byKey;
-  if (STATION_BOXES.loading) return STATION_BOXES.loading;
   if (!isPlatformOrg()) {
-    // station_boxes.json holds the bounding boxes for REUDE's demo G97 photos.
-    STATION_BOXES.byKey = {};
-    STATION_BOXES.ready = true;
+    // station_boxes.json holds the boxes for REUDE's demo G97 photos; other orgs use their inspection's detections.
+    await ensureOrgCurrentTurbine();
     return STATION_BOXES.byKey;
   }
+  if (STATION_BOXES.ready) return STATION_BOXES.byKey;
+  if (STATION_BOXES.loading) return STATION_BOXES.loading;
   STATION_BOXES.loading = (async () => {
     try {
       const res = await fetch('station_boxes.json?v=defectHit1');
@@ -6488,6 +6729,11 @@ function findingCode(row) {
 
 function matchFindingForBox(findings, box) {
   const rows = findings || [];
+  // API detections carry their own id (REUDE's station_boxes.json entries have none, so they match as before).
+  if (box?.findingId) {
+    const exact = rows.find(row => row.id === box.findingId);
+    if (exact) return exact;
+  }
   const code = String(box?.code || '').toUpperCase();
   if (code) {
     const hit = rows.find(row => findingCode(row) === code || String(row.finding || '').toUpperCase().startsWith(code));
@@ -6813,10 +7059,16 @@ function selectAssetPocPoint(surface, pointIndex, findingId) {
           annotated.src = encodeURI(pt.legacyAnnotated);
           return;
         }
-        annotated.style.display = 'none';
-        if (viewport) viewport.classList.add('empty');
-        if (label) label.textContent = pt.surface + ' ' + pt.point + ' · ' + formatRadial(pt, turbine) + ' — station image missing';
-        clearPocBboxOverlay();
+        const missing = () => {
+          if (!isPlatformOrg() && (STATE.pocSurface !== pt.surface || STATE.pocPointIndex !== pt.pointIndex)) return;
+          annotated.style.display = 'none';
+          if (viewport) viewport.classList.add('empty');
+          if (label) label.textContent = pt.surface + ' ' + pt.point + ' · ' + formatRadial(pt, turbine) + ' — station image missing';
+          clearPocBboxOverlay();
+        };
+        // Other orgs: retry an API photo once with the Bearer token before giving up.
+        if (orgImageFallback(annotated, candidates[candidates.length - 1], missing)) return;
+        missing();
       };
       annotated.src = encodeURI(candidates[0]);
       annotated.alt = pt.surface + ' ' + pt.point + ' ' + pt.station;
@@ -7248,9 +7500,10 @@ async function initApp() {
     if (!STATE.db) return;   // redirected to sign in
     NOTIFICATIONS = [];
     STATE.selectedTurbineId = STATE.db.turbines[0]?.id ?? null;
-    const inspectionsNav = document.querySelector('.nav-item[data-tab="inspections"]');
-    if (inspectionsNav) inspectionsNav.style.display = '';
   }
+  // Inspections (all orgs' published inspections, review controls) is for the REUDE platform admin only.
+  const inspectionsNav = document.querySelector('.nav-item[data-tab="inspections"]');
+  if (inspectionsNav && canSeeInspectionsTab()) inspectionsNav.style.display = '';
   initFleetToolbar();
   initBgCanvas();
   setupNav();
