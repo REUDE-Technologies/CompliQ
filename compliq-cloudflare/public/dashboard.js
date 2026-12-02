@@ -6360,6 +6360,35 @@ function openReportForSelection() {
   else applyReportDefect();
 }
 
+const REPORT_BLADES = ['A', 'B', 'C'];
+
+/** Blades switched on in the Report page's blade buttons, in A-B-C order. */
+function reportBladeTabsOn() {
+  const on = [...document.querySelectorAll('.report-blade-tab.is-on')].map(btn => btn.dataset.blade);
+  return REPORT_BLADES.filter(b => on.includes(b));
+}
+
+/** Blades the PDF report covers (falls back to the viewer's blade). */
+function selectedReportBlades() {
+  const on = reportBladeTabsOn();
+  return on.length ? on : [document.getElementById('report-blade')?.value || STATE.selectedBlade || 'A'];
+}
+
+function setReportBladeTabs(blades) {
+  document.querySelectorAll('.report-blade-tab').forEach(btn => {
+    const on = blades.includes(btn.dataset.blade);
+    btn.classList.toggle('is-on', on);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+}
+
+/** The viewer moved to `blade`: keep the multi-selection when it already includes that blade, else select only it. */
+function showReportBlade(blade) {
+  if (!blade) return;
+  const on = reportBladeTabsOn();
+  setReportBladeTabs(on.includes(blade) ? on : [blade]);
+}
+
 function syncReportPicker() {
   const turbineSel = document.getElementById('report-turbine');
   if (!turbineSel || !turbineSel.dataset.bound) return;
@@ -6369,11 +6398,7 @@ function syncReportPicker() {
   const raw = d?.findingId ? rawFinding(d.findingId) : null;
   const bladeSel = document.getElementById('report-blade');
   if (bladeSel) bladeSel.value = raw?.blade || d?.blade || bladeSel.value;
-  document.querySelectorAll('.report-blade-tab').forEach(btn => {
-    const on = btn.dataset.blade === bladeSel?.value;
-    btn.classList.toggle('is-on', on);
-    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
-  });
+  showReportBlade(bladeSel?.value);
   if (raw?.surface) ensureReportSide(raw.surface);
   fillReportDefects(raw?.id || d?.id);
   reportPickerLock = false;
@@ -6394,14 +6419,16 @@ function initReportPicker() {
     const on = btn.dataset.blade === (bladeSel?.value || STATE.selectedBlade || 'A');
     btn.classList.toggle('is-on', on);
     btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    // Blades are a multi-select for the PDF (like the side tabs); at least one stays selected.
+    // The on-screen viewer shows one blade: the one just switched on, otherwise the first still selected.
     btn.addEventListener('click', () => {
       if (!bladeSel) return;
-      bladeSel.value = btn.dataset.blade;
-      document.querySelectorAll('.report-blade-tab').forEach(item => {
-        const selected = item === btn;
-        item.classList.toggle('is-on', selected);
-        item.setAttribute('aria-pressed', selected ? 'true' : 'false');
-      });
+      const turningOff = btn.classList.contains('is-on');
+      if (turningOff && reportBladeTabsOn().length <= 1) return;
+      btn.classList.toggle('is-on', !turningOff);
+      btn.setAttribute('aria-pressed', turningOff ? 'false' : 'true');
+      const now = reportBladeTabsOn();
+      bladeSel.value = !turningOff ? btn.dataset.blade : (now.includes(bladeSel.value) ? bladeSel.value : now[0]);
       onFilter(false);
     });
   });

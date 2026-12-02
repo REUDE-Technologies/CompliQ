@@ -1,16 +1,19 @@
 /* ══════════════════════════════════════════════════════════════════
    CompliQ – automatic inspection report (PDF)
 
-   Page 1  = the cover page of the master report, copied unchanged.
+   Page 1  = the REUDE template cover (reports/cover-template.pdf) with
+             this report's number, page count and dates written in.
    Page 2+ = generated from what the user picked on the Report page:
-             turbine, blade, sides, CAT categories and defect classes.
+             turbine, blades, sides, CAT categories and defect classes.
 
    Needs: jsPDF (already loaded by dashboard.html), pdf-lib (loaded on
    demand from a CDN), and the helpers defined in dashboard.js.
    ══════════════════════════════════════════════════════════════════ */
 
 const RG = {
-  MASTER_URL: 'reports/Gamesa_2MW_Wind_Turbine_Inspection_Report.pdf',
+  // REUDE template cover for every organization: page 1 of the Gamesa master report with its sample report number,
+  // page count and dates taken out; rgFillCover() writes each report's own values in their places.
+  COVER_URL: 'reports/cover-template.pdf',
   LOGO_URL: 'images/report-logo.png',
   REPORT_NO: 'REU_WT_IR_002_2026',
   PDFLIB_URLS: [
@@ -37,15 +40,16 @@ const RG_CAT_NAMES = { 1: 'Cosmetic', 2: 'Minor', 3: 'Moderate', 4: 'Serious', 5
 /* ── small helpers ─────────────────────────────────────────────── */
 
 /*
- * REUDE (platform org) keeps its Gamesa master-report cover page and report number. Other organizations get
- * the generated pages only (no static demo PDF) and a report number built from their own turbine and date.
+ * Every organization gets the REUDE template cover (reports/cover-template.pdf) filled with its own report number
+ * and dates. REUDE (platform org) keeps its report number; other organizations get one built from their own
+ * turbine and date.
  */
 function rgIsPlatformOrg() {
   return typeof isPlatformOrg === 'function' ? isPlatformOrg() : true;
 }
 
 function rgCoverPages() {
-  return rgIsPlatformOrg() ? 1 : 0;
+  return 1;
 }
 
 function rgReportNo() {
@@ -134,30 +138,76 @@ async function rgLogo() {
   }
 }
 
+/* ── REUDE template cover for other organizations ──────────────── */
+
+/**
+ * Writes this report's values on the REUDE template cover (RG.COVER_URL): the report number under
+ * "INSPECTION REPORT", "Page 1 of N" and the date at the top right, and the "Report Number:" / "Report Date:" lines.
+ * Positions follow the template (points from the top of the page). Ported from the CompliQ report project.
+ */
+async function rgFillCover(out, cover, { reportNo, totalPages }) {
+  const { StandardFonts, rgb } = window.PDFLib;
+  const font = await out.embedFont(StandardFonts.Helvetica);
+  const bold = await out.embedFont(StandardFonts.HelveticaBold);
+  const H = cover.getHeight();
+  const W = cover.getWidth();
+  const text = (str, x, baseline, f, size, color = rgb(0, 0, 0)) => cover.drawText(str, { x, y: H - baseline, size, font: f, color });
+  const right = 523.54;
+
+  text(reportNo, W / 2 - font.widthOfTextAtSize(reportNo, 10.5) / 2, 56.16, font, 10.5);
+  const parts = [['Page ', font], ['1', bold], [' of ', font], [String(totalPages), bold]];
+  let x = right - parts.reduce((w, [str, f]) => w + f.widthOfTextAtSize(str, 10), 0);
+  for (const [str, f] of parts) { text(str, x, 70.44, f, 10); x += f.widthOfTextAtSize(str, 10); }
+  const day = rgDate();
+  text(day, right - bold.widthOfTextAtSize(day, 10), 87.14, bold, 10);
+  for (const [label, value, baseline] of [['Report Number: ', reportNo, 266.21], ['Report Date: ', rgLongDate(), 284.45]]) {
+    text(label, 72.02, baseline, font, 11);
+    text(value, 72.02 + font.widthOfTextAtSize(label, 11), baseline, font, 11);
+  }
+}
+
 /* ── what the user selected on the Report page ─────────────────── */
 
 function rgSelection() {
   const turbine = STATE.db?.turbines?.find(t => t.id === reportTurbineId()) || selectedTurbine();
-  const blade = document.getElementById('report-blade')?.value || STATE.selectedBlade || 'A';
+  const viewerBlade = document.getElementById('report-blade')?.value || STATE.selectedBlade || 'A';
+  // Blades picked on the Report page (multi-select). `blade` stays the first one for single-blade helpers.
+  const blades = typeof selectedReportBlades === 'function' ? selectedReportBlades() : [viewerBlade];
+  const blade = blades[0] || viewerBlade;
   const sides = RG_SIDE_ORDER.filter(s => selectedReportSides().includes(s));
   const cats = [...document.querySelectorAll('#report-category-filters input:checked')].map(i => Number(i.value)).sort();
   const classes = [...document.querySelectorAll('#report-class-filters input:checked')].map(i => i.value);
-  return { turbine, blade, sides: sides.length ? sides : ['PS'], cats, classes };
+  return { turbine, blade, blades: blades.length ? blades : [viewerBlade], sides: sides.length ? sides : ['PS'], cats, classes };
 }
 
-function rgFindings(sel) {
+/** The selection narrowed to one blade (each blade's section of the report). */
+function rgBladeSel(sel, blade) {
+  return { ...sel, blade, blades: [blade] };
+}
+
+function rgFindingsForBlade(sel, blade) {
   if (isG97Turbine(sel.turbine)) {
-    const rows = findingsForBlade(sel.blade).filter(r => sel.sides.includes(r.surface));
+    const rows = findingsForBlade(blade).filter(r => sel.sides.includes(r.surface));
     return reportFilteredFindings(rows).map(r => ({ ...r, cls: rgClassOf(r) }));
   }
   /* Turbines without station photos: use the defect register. */
   return (STATE.db.defects || [])
-    .filter(d => d.assetId === sel.turbine?.id && String(d.blade) === String(sel.blade))
+    .filter(d => d.assetId === sel.turbine?.id && String(d.blade) === String(blade))
     .filter(d => sel.cats.includes(Number(d.severity)) && sel.classes.includes(rgClassOf(d)))
     .map(d => ({
-      id: d.id, blade: sel.blade, surface: sel.sides[0], index: 0, finding: d.type,
+      id: d.id, blade, surface: sel.sides[0], index: 0, finding: d.type,
       cat: Number(d.severity), count: 1, verify: false, demo: true, dist: d.dist, cls: rgClassOf(d)
     }));
+}
+
+/** Findings of every selected blade (each row keeps its own `blade`). */
+function rgFindings(sel) {
+  return sel.blades.flatMap(b => rgFindingsForBlade(sel, b).map(r => ({ ...r, blade: r.blade || b })));
+}
+
+/** "Blade 5297" / "Blade A, Blade B" for the selected blades. */
+function rgBladesLabel(sel) {
+  return sel.blades.map(b => bladeDisplayName(b, sel.turbine)).join(', ');
 }
 
 /* ── station photographs ───────────────────────────────────────── */
@@ -481,7 +531,7 @@ function rgDistance(row, turbine) {
 
 function rgSummaryText(sel, rows, stations) {
   const t = sel.turbine;
-  const serial = bladeDisplayName(sel.blade, t);
+  const serial = rgBladesLabel(sel);
   const sideNames = sel.sides.map(s => SIDE_NAME[s] || s).join(', ');
   const parts = [];
   parts.push(`Drone-based visual inspection of ${serial} on ${t?.model || 'the turbine'} (${t?.assetId || ''}) at ${t?.location || t?.site || 'site'}. This report was generated from the CompliQ Report page and covers the ${sideNames.toLowerCase()}, limited to ${sel.cats.length === 5 ? 'all severity categories' : 'severity categories ' + sel.cats.map(c => 'CAT ' + c).join(', ')} and ${sel.classes.length >= document.querySelectorAll('#report-class-filters input').length ? 'all defect classes' : 'the defect classes ' + sel.classes.join(', ')}.`);
@@ -493,10 +543,20 @@ function rgSummaryText(sel, rows, stations) {
   parts.push(`${rows.length} finding(s) at ${stations} station(s) match this selection: ${byCat.map(([c, n]) => `${n} x CAT ${c} (${RG_CAT_NAMES[c]})`).join(', ')}.`);
   const top = rows.slice().sort((a, b) => (b.cat - a.cat) || (a.index - b.index))[0];
   const d = rgDistance(top, t);
-  parts.push(`The most significant finding is ${rgTypeName(top)} (CAT ${top.cat}) on the ${(SIDE_NAME[top.surface] || top.surface).toLowerCase()}${top.index ? ` at station ${rgPoint(top.index)}, ${d.dist} from the root` : ''}. Recommended action: ${SEVERITY_UI[top.cat]?.action || 'review'}.`);
+  const onBlade = sel.blades.length > 1 ? ` of ${bladeDisplayName(top.blade, t)}` : '';
+  parts.push(`The most significant finding is ${rgTypeName(top)} (CAT ${top.cat}) on the ${(SIDE_NAME[top.surface] || top.surface).toLowerCase()}${onBlade}${top.index ? ` at station ${rgPoint(top.index)}, ${d.dist} from the root` : ''}. Recommended action: ${SEVERITY_UI[top.cat]?.action || 'review'}.`);
   const verify = rows.filter(r => r.verify).length;
   if (verify) parts.push(`${verify} finding(s) are marked for verification and should be confirmed by close-up inspection before repair planning.`);
   return parts;
+}
+
+/** REUDE keeps the turbine's recorded date; other orgs show the date of the inspection the report is built from. */
+function rgInspectionDate(t) {
+  if (!rgIsPlatformOrg()) {
+    const day = String((typeof orgActiveInspection === 'function' && orgActiveInspection()?.inspection_date) || '').slice(0, 10);
+    if (day) return day;
+  }
+  return t?.lastInspection || 'xxxx';
 }
 
 function rgDetailsPage(L, sel, rows, stations) {
@@ -519,9 +579,9 @@ function rgDetailsPage(L, sel, rows, stations) {
       { k: 'Location', v: t?.site ? `${t.site}, ${t.state || ''}`.replace(/,\s*$/, '') : (t?.location || '—') },
       { k: 'Wind turbine', v: `${t?.model || '—'}${t?.assetId ? ' (' + t.assetId + ')' : ''}` },
       { k: 'Blade-Serial #', v: serials || '—' },
-      { k: 'Blade in this report', v: bladeDisplayName(sel.blade, t) },
+      { k: sel.blades.length > 1 ? 'Blades in this report' : 'Blade in this report', v: rgBladesLabel(sel) },
       { k: 'Sides in this report', v: sel.sides.map(s => `${SIDE_NAME[s]} (${s})`).join(', ') },
-      { k: 'Inspection date', v: t?.lastInspection || 'xxxx' },
+      { k: 'Inspection date', v: rgInspectionDate(t) },
       { k: 'Report generated', v: `${rgLongDate()}${session.firstName ? ' by ' + [session.firstName, session.lastName].filter(Boolean).join(' ') : ''}` }
     ],
     { noHead: true, size: 9.5 }
@@ -559,7 +619,7 @@ function rgScopeAndClassification(L, sel, rows) {
     [{ key: 'k', label: 'Filter', w: 0.3 }, { key: 'v', label: 'Selection', w: 0.7 }],
     [
       { k: 'Turbine', v: turbineLabel(t) },
-      { k: 'Blade', v: bladeDisplayName(sel.blade, t) },
+      { k: sel.blades.length > 1 ? 'Blades' : 'Blade', v: rgBladesLabel(sel) },
       { k: 'Sides', v: sel.sides.map(s => `${SIDE_NAME[s]} (${s})`).join(', ') },
       { k: 'Categories', v: sel.cats.length ? sel.cats.map(c => `CAT ${c} · ${RG_CAT_NAMES[c]}`).join(', ') : 'None selected' },
       { k: 'Defect classes', v: sel.classes.length ? sel.classes.join(', ') : 'None selected' },
@@ -602,7 +662,7 @@ function rgStationBlock(L, sel, side, index, findings, art) {
   doc.setFontSize(9.5);
   const notes = findings.map(f => {
     const d = rgDistance(f, t);
-    const code = findingCode(f);
+    const code = findingCode(f) || f.code || '';
     return `${code ? code + ' – ' : ''}${rgTypeName(f)} | CAT ${f.cat} (${RG_CAT_NAMES[f.cat]})${f.verify ? ', verification required' : ''} | ${d.dist} from root (${d.radial} span) | ${f.cls}${f.count > 1 ? ` | ${f.count} marks` : ''}. Recommended action: ${SEVERITY_UI[f.cat]?.action || 'review'}.`;
   });
   const noteLines = notes.reduce((n, s) => n + doc.splitTextToSize(rgText(s), RG.W - 16).length, 0);
@@ -687,7 +747,7 @@ function rgConsolidatedTable(L, sel, side, rows) {
       const d = rgDistance(r, t);
       return {
         st: r.index ? `${rgPoint(r.index)}\n${d.radial}` : '—',
-        id: findingCode(r) || '—',
+        id: findingCode(r) || r.code || '—',
         cond: rgTypeName(r) + (r.verify ? ' (verify)' : ''),
         cls: r.cls,
         dist: d.dist,
@@ -712,12 +772,13 @@ function rgOverall(L, sel, rows, sectionNo) {
     [{ key: 'side', label: 'Side', w: 0.28, bold: true },
       ...[5, 4, 3, 2, 1].map(c => ({ key: 'c' + c, label: `CAT ${c}`, w: 0.12, align: 'center' })),
       { key: 'tot', label: 'Total', w: 0.12, align: 'center', bold: true }],
-    [...sel.sides.map(s => {
-      const list = rows.filter(r => r.surface === s);
-      const row = { side: `${SIDE_NAME[s]} (${s})`, tot: String(list.length) };
+    [...sel.blades.flatMap(b => sel.sides.map(s => {
+      const list = rows.filter(r => r.surface === s && (sel.blades.length === 1 || r.blade === b));
+      const label = `${SIDE_NAME[s]} (${s})`;
+      const row = { side: sel.blades.length > 1 ? `${bladeDisplayName(b, t)} · ${label}` : label, tot: String(list.length) };
       [5, 4, 3, 2, 1].forEach(c => { row['c' + c] = String(list.filter(r => r.cat === c).length); });
       return row;
-    }), (() => {
+    })), (() => {
       const row = { side: 'All selected sides', tot: String(rows.length), _bold: {} };
       [5, 4, 3, 2, 1].forEach(c => { row['c' + c] = String(rows.filter(r => r.cat === c).length); row._bold['c' + c] = true; });
       row._bold.side = true;
@@ -731,14 +792,20 @@ function rgOverall(L, sel, rows, sectionNo) {
   L.paragraph('Findings by defect class: ' + Object.entries(byClass).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} (${v})`).join(', ') + '.');
 
   L.heading('', 'Conclusion', 3);
-  const max = Math.max(...rows.map(r => r.cat));
-  const serious = rows.filter(r => r.cat >= 4).length;
-  const moderate = rows.filter(r => r.cat === 3).length;
   const conclusion = [];
-  if (max >= 5) conclusion.push(`${bladeDisplayName(sel.blade, t)} has at least one CAT 5 (Critical) finding in this selection. The turbine should be stopped and the finding confirmed by rope-access / NDT inspection before return to service.`);
-  else if (max === 4) conclusion.push(`${bladeDisplayName(sel.blade, t)} has ${serious} CAT 4 (Serious) finding(s). Repair within 1–3 months with increased monitoring is recommended.`);
-  else if (max === 3) conclusion.push(`${bladeDisplayName(sel.blade, t)} is serviceable. ${moderate} CAT 3 (Moderate) finding(s) should be repaired at the next scheduled maintenance.`);
-  else conclusion.push(`${bladeDisplayName(sel.blade, t)} is serviceable with monitoring. All findings in this selection are CAT ${max} or lower.`);
+  // One line per selected blade (a single-blade report reads exactly as before).
+  sel.blades.forEach(b => {
+    const list = sel.blades.length === 1 ? rows : rows.filter(r => r.blade === b);
+    const name = bladeDisplayName(b, t);
+    if (!list.length) { conclusion.push(`${name} has no findings in this selection.`); return; }
+    const max = Math.max(...list.map(r => r.cat));
+    const serious = list.filter(r => r.cat >= 4).length;
+    const moderate = list.filter(r => r.cat === 3).length;
+    if (max >= 5) conclusion.push(`${name} has at least one CAT 5 (Critical) finding in this selection. The turbine should be stopped and the finding confirmed by rope-access / NDT inspection before return to service.`);
+    else if (max === 4) conclusion.push(`${name} has ${serious} CAT 4 (Serious) finding(s). Repair within 1–3 months with increased monitoring is recommended.`);
+    else if (max === 3) conclusion.push(`${name} is serviceable. ${moderate} CAT 3 (Moderate) finding(s) should be repaired at the next scheduled maintenance.`);
+    else conclusion.push(`${name} is serviceable with monitoring. All findings in this selection are CAT ${max} or lower.`);
+  });
   const verify = rows.filter(r => r.verify).length;
   if (verify) conclusion.push(`${verify} finding(s) are flagged for verification and need a close-up check to confirm their category.`);
   L.bullets(conclusion);
@@ -747,7 +814,8 @@ function rgOverall(L, sel, rows, sectionNo) {
   const priority = rows.slice().sort((a, b) => (b.cat - a.cat) || (a.index - b.index)).slice(0, 10);
   L.bullets(priority.map(r => {
     const d = rgDistance(r, t);
-    return `${r.surface} ${r.index ? rgPoint(r.index) : ''} ${findingCode(r)} ${rgTypeName(r)} (CAT ${r.cat}, ${d.dist} from root): ${SEVERITY_UI[r.cat]?.action || 'review'}.`.replace(/\s+/g, ' ');
+    const bladeBit = sel.blades.length > 1 ? `${bladeDisplayName(r.blade, t)} ` : '';
+    return `${bladeBit}${r.surface} ${r.index ? rgPoint(r.index) : ''} ${findingCode(r) || r.code || ''} ${rgTypeName(r)} (CAT ${r.cat}, ${d.dist} from root): ${SEVERITY_UI[r.cat]?.action || 'review'}.`.replace(/\s+/g, ' ');
   }), { numbered: true });
   if (rows.length > priority.length) L.paragraph(`${rows.length - priority.length} further finding(s) are listed in the consolidated tables above.`, { italic: true, size: 9 });
   L.bullets([
@@ -810,12 +878,13 @@ async function generatePDFReport() {
     if (!rgIsPlatformOrg()) await activateOrgTurbine(sel.turbine.id);
     const rows = rgFindings(sel);
     const g97 = isG97Turbine(sel.turbine);
+    const multi = sel.blades.length > 1;
 
-    /* Group by side and station. */
-    const bySide = {};
-    sel.sides.forEach(s => { bySide[s] = new Map(); });
+    /* Group by blade, side and station. */
+    const bySide = {};   // `${blade}|${side}` -> Map(station index -> findings)
+    sel.blades.forEach(b => sel.sides.forEach(s => { bySide[`${b}|${s}`] = new Map(); }));
     rows.forEach(r => {
-      const m = bySide[r.surface];
+      const m = bySide[`${r.blade}|${r.surface}`];
       if (!m) return;
       if (!m.has(r.index)) m.set(r.index, []);
       m.get(r.index).push(r);
@@ -823,19 +892,21 @@ async function generatePDFReport() {
     const stationCount = Object.values(bySide).reduce((n, m) => n + m.size, 0);
 
     /* Load photos one station at a time. */
-    const art = {};
+    const art = {};      // `${blade}-${side}-${index}` -> rendered station
     if (g97) {
       let done = 0;
-      for (const side of sel.sides) {
-        for (const [index, list] of [...bySide[side].entries()].sort((a, b) => a[0] - b[0])) {
-          done += 1;
-          progress(`Loading photos ${done}/${stationCount}…`);
-          const photo = await rgStationPhoto(sel.blade, side, index);
-          if (!photo) continue;
-          STATION_ASPECT[`${sel.blade}-${side}-${index}`] = photo.bmp.width / photo.bmp.height;
-          const boxes = (STATION_BOXES.byKey[`${sel.blade}-${side}-${index}`] || []).filter(b => Array.isArray(b.bbox_norm));
-          art[`${side}-${index}`] = rgRenderStation(photo, boxes, list, findingsForStation(sel.blade, side, index));
-          photo.bmp.close?.();
+      for (const b of sel.blades) {
+        for (const side of sel.sides) {
+          for (const [index, list] of [...bySide[`${b}|${side}`].entries()].sort((x, y) => x[0] - y[0])) {
+            done += 1;
+            progress(`Loading photos ${done}/${stationCount}…`);
+            const photo = await rgStationPhoto(b, side, index);
+            if (!photo) continue;
+            STATION_ASPECT[`${b}-${side}-${index}`] = photo.bmp.width / photo.bmp.height;
+            const boxes = (STATION_BOXES.byKey[`${b}-${side}-${index}`] || []).filter(x => Array.isArray(x.bbox_norm));
+            art[`${b}-${side}-${index}`] = rgRenderStation(photo, boxes, list, findingsForStation(b, side, index));
+            photo.bmp.close?.();
+          }
         }
       }
     }
@@ -855,44 +926,50 @@ async function generatePDFReport() {
     L.newPage();
     rgScopeAndClassification(L, sel, rows);
 
-    /* Findings per side */
-    L.heading('3.', `${bladeDisplayName(sel.blade, sel.turbine)} – Inspection Findings`, 1, { newPage: true });
-    sel.sides.forEach((side, i) => {
-      const sideRows = rows.filter(r => r.surface === side);
-      L.heading(`3.${i + 1}`, `${SIDE_NAME[side] || side} – Station-by-Station Findings`, 2, { newPage: i > 0 });
-      if (!sideRows.length) {
-        L.paragraph(`No findings on the ${(SIDE_NAME[side] || side).toLowerCase()} match the selected categories and defect classes.`, { italic: true });
-        return;
-      }
-      if (g97) {
-        [...bySide[side].entries()].sort((a, b) => a[0] - b[0]).forEach(([index, list]) => {
-          rgStationBlock(L, sel, side, index, list, art[`${side}-${index}`] || null);
-        });
-      }
-      rgConsolidatedTable(L, sel, side, sideRows);
+    /* Findings: one numbered section per selected blade (3., 4., …), each split by side. */
+    sel.blades.forEach((b, bi) => {
+      const sectionNo = 3 + bi;
+      const bladeSel = rgBladeSel(sel, b);
+      L.heading(`${sectionNo}.`, `${bladeDisplayName(b, sel.turbine)} – Inspection Findings`, 1, { newPage: true });
+      sel.sides.forEach((side, i) => {
+        const sideRows = rows.filter(r => r.blade === b && r.surface === side);
+        L.heading(`${sectionNo}.${i + 1}`, `${SIDE_NAME[side] || side} – Station-by-Station Findings`, 2, { newPage: i > 0 });
+        if (!sideRows.length) {
+          L.paragraph(`No findings on the ${(SIDE_NAME[side] || side).toLowerCase()}${multi ? ` of ${bladeDisplayName(b, sel.turbine)}` : ''} match the selected categories and defect classes.`, { italic: true });
+          return;
+        }
+        if (g97) {
+          [...bySide[`${b}|${side}`].entries()].sort((x, y) => x[0] - y[0]).forEach(([index, list]) => {
+            rgStationBlock(L, bladeSel, side, index, list, art[`${b}-${side}-${index}`] || null);
+          });
+        }
+        rgConsolidatedTable(L, bladeSel, side, sideRows);
+      });
     });
 
-    rgOverall(L, sel, rows, 4);
+    rgOverall(L, sel, rows, 3 + sel.blades.length);
     rgTocPage(doc, L.toc, tocPage);
 
     const generatedPages = doc.internal.getNumberOfPages();
     rgStampPages(doc, logo, generatedPages + rgCoverPages());
 
-    // The cover page comes from REUDE's static Gamesa demo report, so only the platform org gets it.
-    if (rgIsPlatformOrg()) progress('Adding cover page…');
+    progress('Adding cover page…');
     const generated = doc.output('arraybuffer');
     let bytes = generated;
-    if (rgIsPlatformOrg()) try {
+    try {
       const { PDFDocument } = await rgLoadScript(RG.PDFLIB_URLS);
-      const masterRes = await fetch(encodeURI(RG.MASTER_URL));
-      if (!masterRes.ok) throw new Error('Master report HTTP ' + masterRes.status);
+      // Every organization, REUDE included: the REUDE template cover with this report's number, page count and
+      // dates written in (the old static Gamesa page 1 carried "Page 1 of 61" and a fixed June date).
+      const masterRes = await fetch(encodeURI(RG.COVER_URL));
+      if (!masterRes.ok) throw new Error('Cover page HTTP ' + masterRes.status);
       const master = await PDFDocument.load(await masterRes.arrayBuffer());
       const gen = await PDFDocument.load(generated);
       const out = await PDFDocument.create();
       const [cover] = await out.copyPages(master, [0]);
       out.addPage(cover);
       (await out.copyPages(gen, gen.getPageIndices())).forEach(p => out.addPage(p));
-      out.setTitle(`Inspection Report ${rgReportNo()} – ${bladeDisplayName(sel.blade, sel.turbine)}`);
+      await rgFillCover(out, out.getPage(0), { reportNo: rgReportNo(), totalPages: out.getPageCount() });
+      out.setTitle(`Inspection Report ${rgReportNo()} – ${rgBladesLabel(sel)}`);
       out.setAuthor('REUDE Technologies – CompliQ');
       bytes = await out.save();
     } catch (err) {
@@ -900,8 +977,9 @@ async function generatePDFReport() {
       showToast('Cover page could not be added; downloading the generated pages only.', 'error');
     }
 
-    const serial = String(bladeSerial(sel.blade, sel.turbine) || sel.blade).replace(/[^\w-]+/g, '_');
-    const filename = inspectionReportDownloadName().replace(/\.pdf$/i, `_Blade${serial}_${sel.sides.join('-')}.pdf`);
+    const serials = sel.blades.map(b => String(bladeSerial(b, sel.turbine) || b).replace(/[^\w-]+/g, '_'));
+    const bladePart = multi ? `_Blades${serials.join('-')}` : `_Blade${serials[0]}`;
+    const filename = inspectionReportDownloadName().replace(/\.pdf$/i, `${bladePart}_${sel.sides.join('-')}.pdf`);
     const href = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
     const a = document.createElement('a');
     a.href = href;
