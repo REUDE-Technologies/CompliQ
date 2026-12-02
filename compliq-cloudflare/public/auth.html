@@ -413,19 +413,12 @@
             <label><input type="checkbox"> Remember me</label>
             <a href="#" class="forgot" onclick="showForgotPassword(event)">Forgot password?</a>
           </div>
-          <div class="form-group">
-            <label>Organization</label>
-            <select id="login-org" required onchange="updateLoginOrganization()" style="background:#F7FBFB;border:1.5px solid #CBD5E1;border-radius:8px;padding:11px 14px;color:#063235;font-family:Outfit,sans-serif;font-size:0.88rem;width:100%;outline:none;"></select>
-            <small id="login-org-hint" style="display:block;margin-top:6px;color:#28666E;font-size:0.76rem;"></small>
+          <!-- Shown only when this email + password opens more than one account (several organizations or dashboards). -->
+          <div class="form-group" id="login-choose" hidden>
+            <label>Choose the account to open</label>
+            <div id="login-choose-list" style="display:flex;flex-direction:column;gap:8px;"></div>
           </div>
-          <div class="form-group">
-            <label>Dashboard Type</label>
-            <select id="login-sector" style="background:#F7FBFB;border:1.5px solid #CBD5E1;border-radius:8px;padding:11px 14px;color:#063235;font-family:Outfit,sans-serif;font-size:0.88rem;width:100%;outline:none;">
-              <option value="wind">Wind Turbine Dashboard</option>
-              <option value="solar">Solar Farm Dashboard</option>
-            </select>
-          </div>
-          <button type="submit" class="btn-submit">Sign In to Dashboard →</button>
+          <button type="submit" class="btn-submit" id="login-submit">Sign In to Dashboard →</button>
         </form>
         <p class="switch-text">Don't have an account? <a onclick="showTab('register')">Register here</a></p>
       </div>
@@ -517,60 +510,12 @@
   <script>
     const SESSION_KEY = 'compliq_session';
     const USERS_KEY   = 'compliq_users';
-    const ORGS_KEY    = 'compliq_orgs';
     const DELETED_USERS_KEY = 'compliq_deleted_user_emails';
 
     let selectedSector = 'wind';
-    let lastPrefilledOperatorEmail = '';
-    let remoteFleetOperatorEmails = {};
 
-    function organizationKey(name) {
-      return String(name || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '').replace(/^\d+/, '') || 'organization';
-    }
-
-    function getOrganizations() {
-      const saved = JSON.parse(localStorage.getItem(ORGS_KEY) || '[]');
-      const users = JSON.parse(localStorage.getItem(USERS_KEY) || '[]');
-      return [...new Set([...saved, ...users.map(user => user.org).filter(Boolean)])].sort((a, b) => a.localeCompare(b));
-    }
-
-    async function populateLoginOrganizations() {
-      const select = document.getElementById('login-org');
-      if (!select) return;
-      const current = select.value;
-      let organizations = [];
-      try {
-        const remote = await CompliQApi.request('/organizations');
-        organizations = [...new Set(remote.map(org => org.name).filter(Boolean))].sort((a, b) => a.localeCompare(b));
-        remoteFleetOperatorEmails = Object.fromEntries(remote.filter(org => org.operatorEmail).map(org => [org.name, org.operatorEmail]));
-        localStorage.setItem(ORGS_KEY, JSON.stringify(organizations));
-      } catch (_) { /* MongoDB is the source of truth for login organizations. */ }
-      select.innerHTML = '<option value="">Select your organization</option><option value="__admin__">Admin</option>' + organizations.map(org => `<option value="${org.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/\"/g, '&quot;')}">${org.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</option>`).join('');
-      if (organizations.includes(current)) select.value = current;
-      else if (organizations.includes('REUDE Technologies')) select.value = 'REUDE Technologies';
-      updateLoginOrganization();
-    }
-
-    function updateLoginOrganization() {
-      const org = document.getElementById('login-org')?.value || '';
-      const hint = document.getElementById('login-org-hint');
-      const emailInput = document.getElementById('login-email');
-      if (org === '__admin__') {
-        if (!emailInput.value || emailInput.value === lastPrefilledOperatorEmail) emailInput.value = 'admin@reude.tech';
-        lastPrefilledOperatorEmail = 'admin@reude.tech';
-        if (hint) hint.textContent = 'Overall administrator account';
-        return;
-      }
-      const operatorEmail = remoteFleetOperatorEmails[org];
-      if (operatorEmail) {
-        if (!emailInput.value || emailInput.value === lastPrefilledOperatorEmail) emailInput.value = operatorEmail;
-        lastPrefilledOperatorEmail = operatorEmail;
-        if (hint) hint.textContent = `Fleet Operator account: ${operatorEmail}`;
-      } else {
-        if (emailInput.value === lastPrefilledOperatorEmail) emailInput.value = '';
-        lastPrefilledOperatorEmail = '';
-        if (hint) hint.textContent = '';
-      }
+    function escHtml(v) {
+      return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     }
 
 
@@ -636,43 +581,72 @@
       }
     }
 
-    // MongoDB owns account credentials and the organization list.
-    window.addEventListener('DOMContentLoaded', () => { clearCachedPasswords(); populateLoginOrganizations(); });
+    // Sign-in needs only email + password; the server finds the account's organization. The organization list is
+    // no longer shown to anyone, so drop the copy older versions of this page cached in the browser.
+    window.addEventListener('DOMContentLoaded', () => {
+      clearCachedPasswords();
+      try { localStorage.removeItem('compliq_orgs'); } catch (_) {}
+    });
+
+    let pendingAccount = '';
 
     async function handleLogin(e) {
       e.preventDefault();
-      const email  = document.getElementById('login-email').value.trim();
-      const pwd    = document.getElementById('login-pwd').value;
-      const sector = document.getElementById('login-sector').value;
-      const selectedOrg = document.getElementById('login-org').value;
-      if (!selectedOrg) { showMsg('login-msg','error','Please select your organization.'); return; }
+      const email = document.getElementById('login-email').value.trim();
+      const pwd   = document.getElementById('login-pwd').value;
       try {
-        const result = await CompliQApi.login({ email, password: pwd, sector, organization: selectedOrg });
-        const found = { ...result.user, sector };
-        localStorage.setItem(SESSION_KEY, JSON.stringify(found));
-      const sectorKey = sector === 'solar' ? 'compliq_solar_session' : 'compliq_wind_session';
-      localStorage.setItem(sectorKey, JSON.stringify({...found, sector}));
-      
+        const result = await CompliQApi.login({ email, password: pwd, ...(pendingAccount ? { account: pendingAccount } : {}) });
+        if (result.choose) { showAccountChoice(result.choose); return; }
+        finishLogin(result);
+      } catch (error) {
+        pendingAccount = '';
+        showMsg('login-msg', 'error', escHtml(error.message || 'Unable to sign in. Check the API connection and credentials.'));
+      }
+    }
+
+    /** This email + password opens several accounts: list them (only this person's own) and sign in to the one picked. */
+    function showAccountChoice(accounts) {
+      const box = document.getElementById('login-choose');
+      const list = document.getElementById('login-choose-list');
+      const dash = s => (s === 'solar' ? 'Solar Farm dashboard' : 'Wind Turbine dashboard');
+      list.innerHTML = accounts.map(a => `
+        <button type="button" class="btn-submit" data-account="${escHtml(a.id)}" style="margin:0;background:#F7FBFB;color:#063235;border:1.5px solid #CBD5E1;text-align:left;">
+          ${escHtml(a.org)} · ${a.globalAdmin ? 'Administrator console' : escHtml(dash(a.sector))} · ${escHtml(a.role)}
+        </button>`).join('');
+      list.querySelectorAll('[data-account]').forEach(btn => btn.addEventListener('click', () => {
+        pendingAccount = btn.dataset.account;
+        document.getElementById('login-submit').click();
+      }));
+      box.hidden = false;
+      document.getElementById('login-submit').hidden = true;
+      showMsg('login-msg', 'success', 'This email has more than one account. Choose the one to open.');
+    }
+
+    function finishLogin(result) {
+      const found = { ...result.user };
+      const sector = found.sector === 'solar' ? 'solar' : 'wind';
+      found.sector = sector;
+      localStorage.setItem(SESSION_KEY, JSON.stringify(found));
+      localStorage.setItem(sector === 'solar' ? 'compliq_solar_session' : 'compliq_wind_session', JSON.stringify(found));
+
       // TRACK ACTIVE SESSION - User is now logged in RIGHT NOW
       const ACTIVE_SESSIONS_KEY = 'compliq_active_sessions';
-      let activeSessions = JSON.parse(localStorage.getItem(ACTIVE_SESSIONS_KEY) || '{}');
+      let activeSessions = {};
+      try { activeSessions = JSON.parse(localStorage.getItem(ACTIVE_SESSIONS_KEY) || '{}'); } catch (_) {}
       activeSessions[found.email] = {
         email: found.email,
         firstName: found.firstName,
         lastName: found.lastName,
         role: found.role,
-        sector: sector,
+        sector,
         loginTime: new Date().toISOString(),
         lastActivity: new Date().toISOString(),
         status: 'online'
       };
       localStorage.setItem(ACTIVE_SESSIONS_KEY, JSON.stringify(activeSessions));
-        showMsg('login-msg','success',`Welcome back, ${found.firstName}! Redirecting…`);
-        const redirect = result.user.globalAdmin ? 'admin.html' : sector === 'solar' ? 'solar-dashboard.html' : 'dashboard.html';
+      showMsg('login-msg', 'success', `Welcome back, ${escHtml(found.firstName)}! Redirecting…`);
+      const redirect = found.globalAdmin ? 'admin.html' : sector === 'solar' ? 'solar-dashboard.html' : 'dashboard.html';
       setTimeout(() => { window.location.href = redirect; }, 1200);
-      } catch (error) {
-        showMsg('login-msg','error',error.message || 'Unable to sign in. Check the API connection and credentials.');
-      }
     }
 
     async function handleRegister(e) {

@@ -12,3 +12,6 @@
 **/.dev.vars
 **/.env
 **/.env.*
+
+# Private planning notes and sample reports (task queue); never pushed
+/docs/

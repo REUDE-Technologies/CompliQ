@@ -27,7 +27,8 @@
 
   async function login(credentials) {
     const result = await request('/auth/login', { method: 'POST', body: JSON.stringify(credentials) });
-    sessionStorage.setItem(TOKEN_KEY, result.token);
+    // A login can answer { choose: [...] } (several accounts for this email) without signing in yet.
+    if (result.token) sessionStorage.setItem(TOKEN_KEY, result.token);
     return result;
   }
 

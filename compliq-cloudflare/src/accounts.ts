@@ -3,8 +3,8 @@ import { Hono } from "hono";
 import { setCookie, deleteCookie } from "hono/cookie";
 import {
   type Env, type User, USER_SELECT, SELF_SERVICE_ROLES, publicUser, organizationKey, now, clientIp, fail, readJson,
-  str, checkOrigin, sessionToken, requireUser, isGlobalAdmin, canWriteFleetData, tooManyFailures, recordFailure,
-  EMAIL, checkText, unsafeJson,
+  str, checkOrigin, sessionToken, requireUser, isGlobalAdmin, isSolarAdmin, canWriteFleetData, tooManyFailures,
+  recordFailure, EMAIL, checkText, unsafeJson, type C,
 } from "./auth";
 import { hashPassword, verifyPassword, dummyVerify, randomToken, sha256, passwordProblem } from "./security";
 
@@ -15,9 +15,11 @@ accounts.get("/health", async (c) => {
   return c.json({ status: "ok", database: "connected" });
 });
 
-// Sign-up form list. Only organizations with at least one approved member appear, so random
-// sign-ups cannot fill the list. Operator e-mails are no longer published.
-accounts.get("/organizations", async (c) => {
+// Organization list for the platform admins (the solar admin page uses it). It used to be public and fill the
+// login page's organization dropdown; sign-in now finds the organization from the email, so the list is private.
+accounts.get("/organizations", requireUser, async (c) => {
+  const u = c.get("user");
+  if (!isGlobalAdmin(u) && !isSolarAdmin(u)) fail(404, "Not found.");
   const { results } = await c.env.DB.prepare(
     `SELECT o.name, o.org_key AS orgKey FROM organizations o
       WHERE EXISTS (SELECT 1 FROM users u WHERE u.org_id = o.id AND u.status = 'active') ORDER BY o.name`).all();
@@ -67,6 +69,34 @@ accounts.post("/auth/register", async (c) => {
   return c.json({ user: publicUser(u!) }, 201);
 });
 
+/** Sessions, cookie and audit rows for a verified, active account (shared by both sign-in paths). */
+async function signIn(c: C, user: User, password: string, rehash: boolean) {
+  const db = c.env.DB;
+  const ip = clientIp(c);
+  const token = randomToken();
+  const hours = Math.min(Math.max(Number(c.env.SESSION_TTL_HOURS ?? 24) || 24, 1), 24 * 7);
+  const expires = new Date(Date.now() + hours * 3_600_000);
+  const stamp = now();
+  const stmts = [
+    db.prepare("INSERT INTO sessions (token_hash, user_id, expires_at, user_agent, ip) VALUES (?, ?, ?, ?, ?)")
+      .bind(await sha256(token), user.id, expires.toISOString(), str(c.req.header("user-agent"), 300), ip),
+    db.prepare("UPDATE users SET last_login_at = ? WHERE id = ?").bind(stamp, user.id),
+    db.prepare("DELETE FROM auth_failures WHERE kind = 'login' AND email = ?").bind(user.email),
+    db.prepare("INSERT INTO activity_events (org_id, user_id, sector, type) VALUES (?, ?, ?, 'login')").bind(user.org_id, user.id, user.sector),
+  ];
+  if (rehash) stmts.push(db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").bind(await hashPassword(password), user.id));
+  await db.batch(stmts);
+  user.last_login_at = stamp;
+
+  // HttpOnly cookie: page scripts cannot read it, so an injected script cannot steal the session.
+  // The token is still returned for the current dashboard code, which sends it as a Bearer header.
+  setCookie(c, "sid", token, { httpOnly: true, secure: true, sameSite: "Strict", path: "/", expires });
+  return c.json({ token, user: publicUser(user) });
+}
+
+const statusProblem = (u: User) => u.status === "rejected" ? "This account has been rejected."
+  : u.status === "disabled" ? "This account has been disabled." : "This account is awaiting administrator approval.";
+
 accounts.post("/auth/login", async (c) => {
   checkOrigin(c, false);
   const b = await readJson(c);
@@ -76,6 +106,40 @@ accounts.post("/auth/login", async (c) => {
   const organization = String(b.organization ?? "");
   const ip = clientIp(c);
   const db = c.env.DB;
+
+  // ---- Email + password only (current login page): the organization comes from the account itself. ----
+  if (!organization) {
+    const wrong = "Invalid email or password.";
+    if (!email || !password || password.length > 128) fail(401, wrong);
+    if (await tooManyFailures(db, "login", email, ip)) fail(429, "Too many sign-in attempts. Try again in 15 minutes.");
+    // One email can be an account in several organizations and in wind and solar (UNIQUE email+org+sector), each
+    // with its own password. Try the password on each; only accounts it opens are ever used or shown.
+    const { results } = await db.prepare(`${USER_SELECT} WHERE u.email = ? ORDER BY u.global_admin DESC, o.name, u.sector LIMIT 10`)
+      .bind(email).all<User>();
+    const account = str(b.account, 64);
+    const candidates = account ? results.filter((u) => u.id === account) : results;
+    const opened: { u: User; rehash: boolean }[] = [];
+    for (const u of candidates) {
+      const check = await verifyPassword(password, u.password_hash);
+      if (check.ok) opened.push({ u, rehash: check.rehash });
+    }
+    if (!candidates.length) await dummyVerify(password);   // same work for an unknown email
+    if (!opened.length) {
+      await recordFailure(db, "login", email, ip).run();
+      fail(401, wrong);
+    }
+    const active = opened.filter((x) => x.u.status === "active");
+    if (!active.length) fail(403, statusProblem(opened[0].u));     // only after the password is proven
+    if (active.length > 1) {
+      // The same person with the same password in several places: let them pick (their own accounts only).
+      return c.json({
+        choose: active.map(({ u }) => ({ id: u.id, org: u.org_name, sector: u.sector, role: u.role, globalAdmin: isGlobalAdmin(u) })),
+      });
+    }
+    return signIn(c, active[0].u, password, active[0].rehash);
+  }
+
+  // ---- Older login page (organization + dashboard type picked from a list); kept so a cached copy still works. ----
   const wrong = "Invalid email, password, organization, or dashboard type.";
   if (!email || !password || password.length > 128) fail(401, wrong);
   if (await tooManyFailures(db, "login", email, ip)) fail(429, "Too many sign-in attempts. Try again in 15 minutes.");
@@ -90,29 +154,8 @@ accounts.post("/auth/login", async (c) => {
     fail(401, wrong);
   }
   const user = u!;
-  if (user.status !== "active")
-    fail(403, user.status === "rejected" ? "This account has been rejected."
-      : user.status === "disabled" ? "This account has been disabled." : "This account is awaiting administrator approval.");
-
-  const token = randomToken();
-  const hours = Math.min(Math.max(Number(c.env.SESSION_TTL_HOURS ?? 24) || 24, 1), 24 * 7);
-  const expires = new Date(Date.now() + hours * 3_600_000);
-  const stamp = now();
-  const stmts = [
-    db.prepare("INSERT INTO sessions (token_hash, user_id, expires_at, user_agent, ip) VALUES (?, ?, ?, ?, ?)")
-      .bind(await sha256(token), user.id, expires.toISOString(), str(c.req.header("user-agent"), 300), ip),
-    db.prepare("UPDATE users SET last_login_at = ? WHERE id = ?").bind(stamp, user.id),
-    db.prepare("DELETE FROM auth_failures WHERE kind = 'login' AND email = ?").bind(email),
-    db.prepare("INSERT INTO activity_events (org_id, user_id, sector, type) VALUES (?, ?, ?, 'login')").bind(user.org_id, user.id, user.sector),
-  ];
-  if (check.rehash) stmts.push(db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").bind(await hashPassword(password), user.id));
-  await db.batch(stmts);
-  user.last_login_at = stamp;
-
-  // HttpOnly cookie: page scripts cannot read it, so an injected script cannot steal the session.
-  // The token is still returned for the current dashboard code, which sends it as a Bearer header.
-  setCookie(c, "sid", token, { httpOnly: true, secure: true, sameSite: "Strict", path: "/", expires });
-  return c.json({ token, user: publicUser(user) });
+  if (user.status !== "active") fail(403, statusProblem(user));
+  return signIn(c, user, password, check.rehash);
 });
 
 accounts.post("/auth/logout", async (c) => {
