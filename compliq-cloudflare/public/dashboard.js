@@ -689,7 +689,7 @@ function healthText(t) {
 
 function turbineLabel(t) {
   if (!t) return '';
-  const org = t.orgName ? ` · ${t.orgName}` : '';   // set only in "All organizations"
+  const org = ORG_VIEW.all && t.orgName ? ` · ${t.orgName}` : '';   // only in "All organizations" (saved data may carry orgName)
   if (t.name && t.assetId && String(t.name).startsWith(t.assetId)) return t.name + org;
   return `${t.assetId} — ${t.name}${org}`;
 }
@@ -5182,7 +5182,7 @@ function syncAnalyticsFilterUi() {
     return;
   }
   bar.hidden = false;
-  if (nameEl) nameEl.textContent = `${turbine.assetId} · ${turbine.orgName ? turbine.orgName + ' · ' : ''}${turbine.site || turbine.location || ''}`.trim();
+  if (nameEl) nameEl.textContent = `${turbine.assetId} · ${ORG_VIEW.all && turbine.orgName ? turbine.orgName + ' · ' : ''}${turbine.site || turbine.location || ''}`.trim();
 }
 
 function applyAnalyticsFilter() {
@@ -5262,7 +5262,7 @@ function renderHealthChart() {
   const turbines = STATE.db.turbines || [];
   const selectedId = STATE.analyticsTurbineId;
   // "All organizations": two-line labels (code + organization), since codes like WTG-001 repeat across orgs.
-  const labels = turbines.map(t => (t.orgName ? [t.assetId, t.orgName] : t.assetId));
+  const labels = turbines.map(t => (ORG_VIEW.all && t.orgName ? [t.assetId, t.orgName] : t.assetId));
   const data = turbines.map(t => (t.notInspected ? null : Number(t.health) || 0));
 
   CHARTS.health = new Chart(canvas.getContext('2d'), {
@@ -5689,21 +5689,24 @@ function processAIQuery(q) {
   const query = q.toLowerCase();
   const db = STATE.db;
 
+  // Same rules as the Analytics cards: health only for inspected turbines, findings from every source.
+  const rated = db.turbines.filter(t => !t.notInspected);
   if (query.includes('fleet') && query.includes('health')) {
-    const avg = db.turbines.reduce((s,t) => s+t.health, 0) / db.turbines.length;
+    const avg = rated.length ? rated.reduce((s,t) => s+t.health, 0) / rated.length : 0;
     return `Fleet health index: <strong>${avg.toFixed(1)}%</strong><br>${db.turbines.filter(t=>t.status==='critical').length} critical, ${db.turbines.filter(t=>t.status==='warning').length} advisory.`;
   }
   if (query.includes('critical') || (query.includes('defect') && (query.includes('sev') || query.includes('high')))) {
-    const crits = db.defects.filter(d => d.severity >= 4);
+    const crits = (isPlatformOrg() ? db.defects : getAnalyticsDefects()).filter(d => Number(d.severity) >= 4);
     if (!crits.length) return 'No critical or high-severity defects currently recorded. ✓';
     return `<strong>${crits.length} critical/high defects:</strong><br>` +
       crits.map(d => {
         const t = db.turbines.find(t2=>t2.id===d.assetId);
-        return `• ${d.id} — ${d.type} on ${t?.assetId} Blade ${d.blade} (SEV-${d.severity})`;
+        return `• ${d.id} — ${d.type} on ${t?.assetId}${d.blade ? ` Blade ${d.blade}` : ''} (SEV-${d.severity})`;
       }).join('<br>');
   }
   if (query.includes('lowest health') || query.includes('worst')) {
-    const worst = [...db.turbines].sort((a,b) => a.health - b.health)[0];
+    const worst = [...rated].sort((a,b) => a.health - b.health)[0];
+    if (!worst) return 'No inspected turbines yet.';
     return `Lowest health: <strong>${turbineLabel(worst)}</strong><br>Health: ${worst.health}% | Status: ${worst.status.toUpperCase()}<br>Anomalies: ${worst.anomalies}<br>Location: ${worst.location}`;
   }
   if (query.includes('turbine 3') || query.includes('wtg-003') || query.includes('gujarat')) {
