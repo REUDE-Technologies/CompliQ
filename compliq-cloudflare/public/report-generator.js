@@ -575,7 +575,7 @@ function rgDetailsPage(L, sel, rows, stations) {
   L.table(
     [{ key: 'k', label: '', w: 0.3 }, { key: 'v', label: '', w: 0.7 }],
     [
-      { k: 'Company/ Organization', v: (typeof currentOrgName === 'function' ? currentOrgName() : session.org) || 'xxxx' },
+      { k: 'Company/ Organization', v: (t?.orgName || (typeof currentOrgName === 'function' ? currentOrgName() : session.org)) || 'xxxx' },
       { k: 'Location', v: t?.site ? `${t.site}, ${t.state || ''}`.replace(/,\s*$/, '') : (t?.location || '—') },
       { k: 'Wind turbine', v: `${t?.model || '—'}${t?.assetId ? ' (' + t.assetId + ')' : ''}` },
       { k: 'Blade-Serial #', v: serials || '—' },

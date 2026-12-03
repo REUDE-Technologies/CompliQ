@@ -38,7 +38,10 @@ function currentOrgKey() {
 // The choice is an orgKey in sessionStorage (this tab only) and is honoured only for the global admin. REUDE stays the
 // hardcoded demo; any other organization is read from the API with ?org_id= and is read-only from here.
 const ORG_VIEW_KEY = 'compliq_view_org';
-const ORG_VIEW = { orgs: [], current: null, own: null, other: false, warned: false };
+// all = "All organizations" (value '*'): every organization's real data combined, read-only. REUDE's hardcoded demo is
+// not part of it (only data from the database is combined).
+const ORG_VIEW_ALL = '*';
+const ORG_VIEW = { orgs: [], current: null, own: null, other: false, all: false, warned: false };
 
 function sessionUser() {
   try { return JSON.parse(localStorage.getItem(SESSION_KEY) || 'null') || {}; } catch (_) { return {}; }
@@ -67,9 +70,10 @@ async function resolveOrgView() {
   }
   const ownKey = String(u.orgKey || '').toLowerCase();
   ORG_VIEW.own = ORG_VIEW.orgs.find(o => o.orgKey === ownKey) || ORG_VIEW.orgs.find(o => o.isPlatform) || null;
-  ORG_VIEW.current = pick ? ORG_VIEW.orgs.find(o => o.orgKey === pick) || null : ORG_VIEW.own;
-  if (pick && !ORG_VIEW.current) { clearOrgView(); location.reload(); return false; }   // removed or unknown org
-  ORG_VIEW.other = !!(ORG_VIEW.current && ORG_VIEW.own && ORG_VIEW.current.id !== ORG_VIEW.own.id);
+  ORG_VIEW.all = pick === ORG_VIEW_ALL;
+  ORG_VIEW.current = ORG_VIEW.all ? null : pick ? ORG_VIEW.orgs.find(o => o.orgKey === pick) || null : ORG_VIEW.own;
+  if (pick && !ORG_VIEW.all && !ORG_VIEW.current) { clearOrgView(); location.reload(); return false; }   // removed or unknown org
+  ORG_VIEW.other = ORG_VIEW.all || !!(ORG_VIEW.current && ORG_VIEW.own && ORG_VIEW.current.id !== ORG_VIEW.own.id);
   if (ORG_VIEW.other) ORG_FLEET_SYNC.readOnly = true;
   renderOrgViewSelector();
   return true;
@@ -80,11 +84,13 @@ function renderOrgViewSelector() {
   const sel = document.getElementById('org-view-select');
   if (!wrap || !sel || !ORG_VIEW.orgs.length) return;
   sel.innerHTML = ORG_VIEW.orgs.map(o =>
-    `<option value="${escHtml(o.orgKey)}">${escHtml(o.name)}${o === ORG_VIEW.own ? ' (yours)' : ''}</option>`).join('');
-  sel.value = ORG_VIEW.current?.orgKey || ORG_VIEW.own?.orgKey || '';
+    `<option value="${escHtml(o.orgKey)}">${escHtml(o.name)}${o === ORG_VIEW.own ? ' (yours)' : ''}</option>`).join('')
+    + `<option value="${ORG_VIEW_ALL}">All organizations</option>`;
+  sel.value = ORG_VIEW.all ? ORG_VIEW_ALL : ORG_VIEW.current?.orgKey || ORG_VIEW.own?.orgKey || '';
   wrap.hidden = false;
   wrap.classList.toggle('is-other', ORG_VIEW.other);
-  wrap.title = ORG_VIEW.other ? `Viewing ${ORG_VIEW.current.name} (read-only fleet records)` : 'Viewing your own organization';
+  wrap.title = ORG_VIEW.all ? 'Viewing all organizations combined (read-only; REUDE demo data not included)'
+    : ORG_VIEW.other ? `Viewing ${ORG_VIEW.current.name} (read-only fleet records)` : 'Viewing your own organization';
   sel.onchange = () => {
     try {
       if (sel.value === ORG_VIEW.own?.orgKey) clearOrgView();
@@ -96,11 +102,12 @@ function renderOrgViewSelector() {
 
 /** `?org_id=<id>` while the global admin views another organization, otherwise ''. */
 function orgViewQuery() {
-  return ORG_VIEW.other ? `?org_id=${encodeURIComponent(ORG_VIEW.current.id)}` : '';
+  return ORG_VIEW.other && !ORG_VIEW.all ? `?org_id=${encodeURIComponent(ORG_VIEW.current.id)}` : '';
 }
 
 /** Name of the organization whose dashboard is shown (the viewed one for the global admin). */
 function currentOrgName() {
+  if (ORG_VIEW.all) return 'All organizations';
   return ORG_VIEW.other ? ORG_VIEW.current.name : (sessionUser().org || '');
 }
 
@@ -314,7 +321,7 @@ function saveDB(db) {
   }
   if (ORG_VIEW.other) {
     // The admin is looking at another organization: its fleet records are never written from here.
-    if (!ORG_VIEW.warned) showToast(`Viewing ${ORG_VIEW.current.name}: changes are not saved from here.`, 'error');
+    if (!ORG_VIEW.warned) showToast(`Viewing ${ORG_VIEW.all ? 'all organizations' : currentOrgName()}: changes are not saved from here.`, 'error');
     ORG_VIEW.warned = true;
     return;
   }
@@ -368,6 +375,7 @@ function redirectToLogin() {
  * inspections-view.js add/refresh the org's turbines and inspections from GET /api/turbines.
  */
 async function loadOrgDB() {
+  if (ORG_VIEW.all) return loadAllOrgsDB();
   let db = null;
   try {
     db = normalizeFleetDb(await window.CompliQApi.request(`/data/${DB_KEY}${orgViewQuery()}`));
@@ -388,6 +396,42 @@ async function loadOrgDB() {
   writeOrgFleetCache(db);
   await loadOrgAnalytics(db);
   return db;
+}
+
+/**
+ * "All organizations" (global admin): every organization's own fleet store plus its Inspection Studio turbines,
+ * combined into one read-only fleet. Turbine ids are renumbered so they never collide, each turbine keeps its
+ * organization (orgName/orgId), and findings are matched to turbines by database id, never by code (WTG-001 repeats).
+ */
+async function loadAllOrgsDB() {
+  const combined = emptyFleetDb();
+  let nextId = 1;
+  for (const org of ORG_VIEW.orgs.filter(o => !o.isPlatform)) {
+    let sub = null;
+    try {
+      sub = normalizeFleetDb(await window.CompliQApi.request(`/data/${DB_KEY}?org_id=${encodeURIComponent(org.id)}`));
+    } catch (err) {
+      if (err?.status === 401) { redirectToLogin(); return null; }
+      console.warn('Fleet data unavailable for', org.name, err?.message || err);
+    }
+    sub = sub || emptyFleetDb();
+    try { await window.CompliQInspections?.mergeIntoFleet(sub, { orgId: org.id, orgName: org.name }); }
+    catch (err) { console.warn('Inspection turbines unavailable for', org.name, err?.message || err); }
+    const idMap = new Map();
+    sub.turbines.forEach(t => {
+      const id = nextId++;
+      idMap.set(String(t.id), id);
+      combined.turbines.push({ ...t, id, orgName: org.name, orgId: org.id });
+    });
+    sub.defects.forEach(d => combined.defects.push({
+      ...d, id: `${org.orgKey}:${d.id}`, assetId: idMap.get(String(d.assetId)) ?? d.assetId, orgName: org.name
+    }));
+    combined.manualRecords.push(...sub.manualRecords);
+    combined.inspectionLogs.push(...sub.inspectionLogs);
+  }
+  tidyOrgFleetDb(combined);
+  await loadOrgAnalytics(combined);
+  return combined;
 }
 
 function queueOrgFleetSave(db) {
@@ -616,7 +660,7 @@ async function loadOrgAnalytics(db) {
     const [res, labels] = await Promise.all([window.CompliQApi.request(`/analytics/anomalies${orgViewQuery()}`), orgClassLabels()]);
     ORG_INSP.analytics = (res.defects || []).map(d => {
       const turbine = db.turbines.find(t => t.dbId === d.turbineId)
-        || db.turbines.find(t => String(t.assetId || '').toUpperCase() === String(d.assetCode || '').toUpperCase());
+        || (!ORG_VIEW.all && db.turbines.find(t => String(t.assetId || '').toUpperCase() === String(d.assetCode || '').toUpperCase()));
       if (!turbine) return null;
       return {
         id: `INSP-${d.id}`, assetId: turbine.id, type: labels[d.type] || d.type || 'Other',
@@ -638,8 +682,9 @@ function canSeeInspectionsTab() {
 
 function turbineLabel(t) {
   if (!t) return '';
-  if (t.name && t.assetId && String(t.name).startsWith(t.assetId)) return t.name;
-  return `${t.assetId} — ${t.name}`;
+  const org = t.orgName ? ` · ${t.orgName}` : '';   // set only in "All organizations"
+  if (t.name && t.assetId && String(t.name).startsWith(t.assetId)) return t.name + org;
+  return `${t.assetId} — ${t.name}${org}`;
 }
 
 function migrateFleetDb(db) {
@@ -5118,7 +5163,7 @@ function syncAnalyticsFilterUi() {
     return;
   }
   bar.hidden = false;
-  if (nameEl) nameEl.textContent = `${turbine.assetId} · ${turbine.site || turbine.location || ''}`.trim();
+  if (nameEl) nameEl.textContent = `${turbine.assetId} · ${turbine.orgName ? turbine.orgName + ' · ' : ''}${turbine.site || turbine.location || ''}`.trim();
 }
 
 function applyAnalyticsFilter() {
@@ -5196,7 +5241,8 @@ function renderHealthChart() {
   const theme = getChartTheme();
   const turbines = STATE.db.turbines || [];
   const selectedId = STATE.analyticsTurbineId;
-  const labels = turbines.map(t => t.assetId);
+  // "All organizations": two-line labels (code + organization), since codes like WTG-001 repeat across orgs.
+  const labels = turbines.map(t => (t.orgName ? [t.assetId, t.orgName] : t.assetId));
   const data = turbines.map(t => Number(t.health) || 0);
 
   CHARTS.health = new Chart(canvas.getContext('2d'), {
