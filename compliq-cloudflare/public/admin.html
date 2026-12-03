@@ -670,6 +670,9 @@
     <div class="create-org-form" id="create-org-form">
       <label style="font-size:0.82rem;font-weight:700;color:var(--text);display:block;margin-bottom:6px;">Organization Name</label>
       <input type="text" id="new-org-name" placeholder="e.g. REUDE Energy GmbH">
+      <label style="font-size:0.82rem;font-weight:700;color:var(--text);display:block;margin-bottom:6px;">Login email</label>
+      <input type="email" id="new-org-email" placeholder="e.g. operations@company.com" autocomplete="off">
+      <p style="font-size:0.76rem;color:#5a8a8f;margin:-4px 0 12px;">This email signs in to the new organization with a one-time password, which must be changed at first sign-in.</p>
       <div style="display:flex;gap:10px;">
         <button class="btn btn-teal" onclick="createOrg()">Create</button>
         <button class="btn" style="background:var(--bg);border:1.5px solid var(--border);" onclick="toggleCreateOrg()">Cancel</button>
@@ -1208,35 +1211,35 @@ function toggleCreateOrg() {
 
 async function createOrg() {
   const name = document.getElementById('new-org-name').value.trim();
+  const email = document.getElementById('new-org-email').value.trim().toLowerCase();
   if (!name) { alert('Please enter an organization name.'); return; }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) { alert('Please enter a valid login email for this organization.'); return; }
   const orgs = JSON.parse(localStorage.getItem('compliq_orgs') || '[]');
   const orgKey = organizationKey(name);
-  if ([...orgs, ...getUsers().map(user => user.org).filter(Boolean)].some(org => organizationKey(org) === orgKey)) { alert('An organization with this name already exists.'); return; }
+  if ([...orgs, ...getUsers().map(user => user.org).filter(Boolean), ...ADMIN_ORGS.list.map(o => o.name)].some(org => organizationKey(org) === orgKey)) { alert('An organization with this name already exists.'); return; }
   let created;
   try {
-    created = await CompliQApi.request('/admin/organizations', { method: 'POST', body: JSON.stringify({ name }) });
+    created = await CompliQApi.request('/admin/organizations', { method: 'POST', body: JSON.stringify({ name, email }) });
   } catch (error) {
-    alert(error.message || 'Could not create this organization in MongoDB.');
+    alert(error.message || 'Could not create this organization.');
     return;
   }
   orgs.push(name);
   localStorage.setItem('compliq_orgs', JSON.stringify(orgs));
-  const email = `operator@${orgKey}.tech`;
+  const login = created.operator?.email || email;
   const users = getUsers();
-  if (!users.some(user => user.email.toLowerCase() === email.toLowerCase())) {
+  if (created.operator && !users.some(user => user.email.toLowerCase() === login && (user.orgKey || organizationKey(user.org)) === orgKey)) {
     users.push(created.operator);
     localStorage.setItem(USERS_KEY, JSON.stringify(users));
   }
-  const fleetDbKey = `reude_fleet_db:${orgKey}`;
-  if (!localStorage.getItem(fleetDbKey)) {
-    localStorage.setItem(fleetDbKey, JSON.stringify({ turbines: [], defects: [], manualRecords: [], inspectionLogs: [] }));
-  }
   document.getElementById('new-org-name').value = '';
+  document.getElementById('new-org-email').value = '';
   document.getElementById('create-org-form').classList.remove('open');
   renderUsers();
+  await loadAdminOrgs();
   renderOrgs();
   await refreshAdminOverview({ render: false });
-  alert(`Organization created. Fleet Operator login: ${email}\nOne-time password: ${created.defaultPassword}\n(Copy it now. It must be changed at first sign-in.)`);
+  alert(`Organization created. Login: ${login}\nOne-time password: ${created.defaultPassword}\n(Copy it now. It must be changed at first sign-in.)`);
 }
 
 async function removeOrganization(orgKey) {
@@ -1280,13 +1283,86 @@ async function removeOrganization(orgKey) {
     if (key?.endsWith(`:${normalizedKey}`)) localStorage.removeItem(key);
   }
   renderUsers();
+  await loadAdminOrgs();
   renderOrgs();
   updatePendingBadge();
   await refreshAdminOverview({ render: false });
   alert(`Organization “${orgName}” and ${removedUsers.length} account(s) were removed.`);
 }
 
+// Organization list from the server (GET /api/admin/organizations): counts, built-in flag, and the dashboard switcher.
+const ADMIN_ORGS = { list: [], loaded: false };
+
+function adminEsc(v) {
+  return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+async function loadAdminOrgs() {
+  try {
+    ADMIN_ORGS.list = (await CompliQApi.request('/admin/organizations')).organizations || [];
+    ADMIN_ORGS.loaded = true;
+  } catch (error) {
+    console.warn('Organization list unavailable, using the local list:', error.message);
+    ADMIN_ORGS.loaded = false;
+  }
+}
+
+/** Opens the wind dashboard showing this organization (REUDE = its demo; others = their live data, read-only). */
+function viewOrgDashboard(orgKey) {
+  const org = ADMIN_ORGS.list.find(o => o.orgKey === orgKey);
+  try {
+    if (!org || org.isPlatform) sessionStorage.removeItem('compliq_view_org');
+    else sessionStorage.setItem('compliq_view_org', orgKey);
+  } catch (_) {}
+  window.location.href = 'dashboard.html';
+}
+
+function orgWhen(iso) {
+  if (!iso) return 'no activity yet';
+  const text = String(iso);
+  const d = new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(text) ? text : text.replace(' ', 'T') + 'Z');
+  return isNaN(d) ? text.slice(0, 10) : `last activity ${d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}`;
+}
+
 function renderOrgs() {
+  if (!ADMIN_ORGS.loaded) return renderOrgsLocal();
+  const container = document.getElementById('orgs-list');
+  const users = getUsers().filter(u => !u.globalAdmin);
+  if (!ADMIN_ORGS.list.length) {
+    container.innerHTML = '<div class="empty-state"><div class="emoji">🏢</div>No organizations yet. Create one above.</div>';
+    return;
+  }
+  container.innerHTML = ADMIN_ORGS.list.map((o, idx) => {
+    const members = users.filter(u => (u.orgKey || organizationKey(u.org)) === o.orgKey);
+    const key = adminEsc(o.orgKey);
+    const actions = `<button class="btn btn-teal" onclick="event.stopPropagation();viewOrgDashboard('${key}')">View dashboard</button>`
+      + (o.isPlatform ? '<span>Built-in</span>' : `<button class="btn btn-danger" onclick="event.stopPropagation();removeOrganization('${key}')">Remove organization</button>`);
+    const stats = `${o.activeMembers}/${o.members} active member${o.members !== 1 ? 's' : ''} · ${o.turbines} turbine${o.turbines !== 1 ? 's' : ''} · ${o.inspectionsPublished} published inspection${o.inspectionsPublished !== 1 ? 's' : ''} · ${orgWhen(o.lastActivity)}`;
+    return `
+    <div class="org-accordion">
+      <div class="org-acc-header" onclick="toggleAcc('acc-${idx}')">
+        <div><h4>🏢 ${adminEsc(o.name)}</h4><span style="font-size:0.76rem;color:#5a8a8f;">${adminEsc(stats)}</span></div>
+        <div style="display:flex;align-items:center;gap:10px;">${actions}</div>
+      </div>
+      <div class="org-acc-body" id="acc-${idx}">
+        ${members.length === 0 ? '<p style="color:#94b3b6;font-size:0.84rem;">No members in this organization yet.</p>' :
+          `<table><thead><tr><th></th><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th>Last sign-in</th></tr></thead><tbody>
+          ${members.map(u => `<tr>
+            <td><div class="avatar" style="width:28px;height:28px;font-size:0.7rem;">${adminEsc(initials(u))}</div></td>
+            <td>${adminEsc(`${u.firstName || ''} ${u.lastName || ''}`.trim())}</td>
+            <td>${adminEsc(u.email)}</td>
+            <td><span class="badge badge-role">${adminEsc(u.role || '—')}</span></td>
+            <td><span class="badge ${u.status === 'active' ? 'badge-active' : u.status === 'rejected' ? 'badge-rejected' : 'badge-pending'}">${adminEsc(u.status || 'pending')}</span></td>
+            <td>${u.lastLoginAt ? adminEsc(String(u.lastLoginAt).slice(0, 10)) : '—'}</td>
+          </tr>`).join('')}
+          </tbody></table>`}
+      </div>
+    </div>`;
+  }).join('');
+}
+
+/** Previous list built in the browser; used only if GET /api/admin/organizations is unavailable. */
+function renderOrgsLocal() {
   const users = getUsers().filter(u=>u.email!==ADMIN_EMAIL);
   const orgGroups = groupBy(users,'org');
   // Also include manually created orgs
@@ -1410,6 +1486,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     localStorage.setItem('compliq_orgs', JSON.stringify(snapshot.organizations.map(organization => organization.name)));
     adminOverviewData = snapshot.overview;
     localStorage.setItem('compliq_admin_overview_cache', JSON.stringify(adminOverviewData));
+    await loadAdminOrgs();
+    if (activeTab === 'orgs') renderOrgs();
   } catch (error) {
     console.error('Could not load organization accounts from MongoDB:', error.message);
     adminOverviewData = JSON.parse(localStorage.getItem('compliq_admin_overview_cache') || 'null');

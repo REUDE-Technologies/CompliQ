@@ -348,12 +348,16 @@
    * fleet list (in memory; they are saved with the fleet the next time someone saves it), and bring the last
    * inspection date and finding count of matching turbines up to date.
    */
-  async function mergeIntoFleet(db) {
+  async function mergeIntoFleet(db, scope = null) {
     if (!db || !Array.isArray(db.turbines) || !window.CompliQApi?.hasSession()) return 0;
     let turbines = [];
-    try { turbines = (await api('/turbines')).turbines || []; } catch (_) { return 0; }
+    // scope = { orgId, orgName }: the global admin viewing another organization on the dashboard.
+    const route = scope?.orgId ? `/turbines?org_id=${encodeURIComponent(scope.orgId)}` : '/turbines';
+    try { turbines = (await api(route)).turbines || []; } catch (_) { return 0; }
     const u = user() || {};
-    const mine = turbines.filter((t) => !u.globalAdmin || String(t.org_name || '').toLowerCase() === String(u.org || '').toLowerCase());
+    const mine = scope?.orgId
+      ? turbines.filter((t) => String(t.org_id) === String(scope.orgId))
+      : turbines.filter((t) => !u.globalAdmin || String(t.org_name || '').toLowerCase() === String(u.org || '').toLowerCase());
     let added = 0;
     for (const t of mine) {
       const existing = db.turbines.find((x) => String(x.assetId || '').toUpperCase() === String(t.code).toUpperCase());

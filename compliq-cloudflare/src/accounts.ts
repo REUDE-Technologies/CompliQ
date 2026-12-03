@@ -260,8 +260,10 @@ function dataKey(u: User, key: string) {
 accounts.get("/data/:key", async (c) => {
   const u = c.get("user");
   const key = dataKey(u, c.req.param("key"));
+  // The global admin may READ another organization's store (dashboard "Viewing" switcher). PUT never takes org_id.
+  const orgId = isGlobalAdmin(u) && c.req.query("org_id") ? str(c.req.query("org_id"), 64) : u.org_id;
   const row = await c.env.DB.prepare("SELECT r2_key, version FROM fleet_data WHERE org_id = ? AND key = ?")
-    .bind(u.org_id, key).first<{ r2_key: string; version: number }>();
+    .bind(orgId, key).first<{ r2_key: string; version: number }>();
   const obj = row ? await c.env.FILES.get(row.r2_key) : null;
   if (!row || !obj) return c.json(null);
   return new Response(obj.body, { headers: { "content-type": "application/json", etag: `"v${row.version}"` } });

@@ -174,28 +174,49 @@ admin.post("/users/reset-password", async (c) => {
 });
 
 // ---------- organizations ----------
-/** Every organization gets its own random one-time operator password (the old server gave all of them the same one). */
-async function createOperator(db: D1Database, orgId: string, orgKey: string) {
+/**
+ * Every organization gets its own random one-time operator password (the old server gave all of them the same one).
+ * The login email is the one the admin typed; without one it falls back to the old operator@<orgKey>.tech.
+ * must_change_password = 1, so the first sign-in asks for a new password.
+ */
+async function createOperator(db: D1Database, orgId: string, orgKey: string, email = `operator@${orgKey}.tech`) {
   const temp = temporaryPassword();
   const id = crypto.randomUUID();
   const stmt = db.prepare(
     `INSERT INTO users (id, org_id, email, first_name, last_name, role, sector, status, provisioned, must_change_password, password_hash)
      VALUES (?, ?, ?, 'Fleet', 'Operator', 'Fleet Operator', 'wind', 'active', 1, 1, ?)`)
-    .bind(id, orgId, `operator@${orgKey}.tech`, await hashPassword(temp));
+    .bind(id, orgId, email, await hashPassword(temp));
   return { id, temp, stmt };
 }
 const userById = (db: D1Database, id: string) => db.prepare(`${USER_SELECT} WHERE u.id = ?`).bind(id).first<User>();
 
+// Organization list for the admin console and the dashboard's "Viewing" switcher (global admin only).
+admin.get("/organizations", requireGlobalAdmin, async (c) => {
+  const { results } = await c.env.DB.prepare(
+    `SELECT o.id, o.name, o.org_key AS orgKey, o.is_platform AS isPlatform, o.created_at AS createdAt,
+            (SELECT COUNT(*) FROM users u WHERE u.org_id = o.id) AS members,
+            (SELECT COUNT(*) FROM users u WHERE u.org_id = o.id AND u.status = 'active') AS activeMembers,
+            (SELECT COUNT(*) FROM turbines t WHERE t.org_id = o.id) AS turbines,
+            (SELECT COUNT(*) FROM inspections i WHERE i.org_id = o.id AND i.status = 'published') AS inspectionsPublished,
+            (SELECT MAX(e.created_at) FROM activity_events e WHERE e.org_id = o.id) AS lastActivity
+       FROM organizations o ORDER BY o.is_platform DESC, o.name`).all<Record<string, unknown>>();
+  return c.json({ organizations: results.map((o) => ({ ...o, isPlatform: o.isPlatform === 1 })) });
+});
+
 admin.post("/organizations", requireGlobalAdmin, async (c) => {
   const db = c.env.DB;
-  const name = str((await readJson(c)).name, 120);
+  const body = await readJson(c);
+  const name = str(body.name, 120);
   if (!name) fail(400, "Organization name is required.");
+  // Login email for the organization's first account (any address); optional for older callers.
+  const email = str(body.email, 254).toLowerCase();
+  if (email && !EMAIL.test(email)) fail(400, "Enter a valid email address for the organization's login.");
   const orgKey = organizationKey(name);
   if (orgKey === PLATFORM_KEY || orgKey === "organization") fail(409, "This organization already exists.");
   if (await db.prepare("SELECT 1 FROM organizations WHERE org_key = ?").bind(orgKey).first())
     fail(409, "An organization with this name already exists.");
   const orgId = crypto.randomUUID();
-  const op = await createOperator(db, orgId, orgKey);
+  const op = await createOperator(db, orgId, orgKey, email || undefined);
   await db.batch([db.prepare("INSERT INTO organizations (id, name, org_key) VALUES (?, ?, ?)").bind(orgId, name, orgKey), op.stmt]);
   return c.json({ organization: { name, orgKey }, operator: publicUser((await userById(db, op.id))!), defaultPassword: op.temp }, 201);
 });
