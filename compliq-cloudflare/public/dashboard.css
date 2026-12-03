@@ -3148,6 +3148,13 @@ input[type=range] { width: 90px; accent-color: var(--c-teal); }
   stroke: var(--finding, #0FA4AF);
   stroke-width: 6;
 }
+/* Clean (unannotated) photos from Inspection Studio: show every box, not only on hover. */
+.asset-poc-bbox-overlay .bbox-hit.is-drawn polygon {
+  fill: transparent;
+  stroke: var(--finding, #0FA4AF);
+  stroke-width: 2.5;
+  vector-effect: non-scaling-stroke;
+}
 .asset-poc-bbox-overlay .bbox-hit.is-on polygon {
   fill: color-mix(in srgb, var(--finding, #0FA4AF) 22%, transparent);
   stroke: var(--finding, #0FA4AF);
