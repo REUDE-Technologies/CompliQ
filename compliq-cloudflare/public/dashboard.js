@@ -26,10 +26,82 @@ function currentOrgKey() {
   if (_currentOrgKey !== undefined) return _currentOrgKey;
   let user = null;
   try { user = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null'); } catch (_) { user = null; }
-  // Same normalisation as the server's organizationKey(), for sessions saved before orgKey existed.
-  _currentOrgKey = String(user?.orgKey || '').trim().toLowerCase()
+  // The global admin can view another organization's dashboard (the "Viewing" switcher); everything below then
+  // behaves exactly as for that organization's own users. Same normalisation as the server's organizationKey().
+  _currentOrgKey = viewedOrgKey()
+    || String(user?.orgKey || '').trim().toLowerCase()
     || String(user?.org || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '').replace(/^\d+/, '');
   return _currentOrgKey;
+}
+
+// ── Global admin: "Viewing" organization switcher ──
+// The choice is an orgKey in sessionStorage (this tab only) and is honoured only for the global admin. REUDE stays the
+// hardcoded demo; any other organization is read from the API with ?org_id= and is read-only from here.
+const ORG_VIEW_KEY = 'compliq_view_org';
+const ORG_VIEW = { orgs: [], current: null, own: null, other: false, warned: false };
+
+function sessionUser() {
+  try { return JSON.parse(localStorage.getItem(SESSION_KEY) || 'null') || {}; } catch (_) { return {}; }
+}
+
+function viewedOrgKey() {
+  if (!sessionUser().globalAdmin) return '';
+  try { return String(sessionStorage.getItem(ORG_VIEW_KEY) || '').trim().toLowerCase(); } catch (_) { return ''; }
+}
+
+function clearOrgView() {
+  try { sessionStorage.removeItem(ORG_VIEW_KEY); } catch (_) {}
+}
+
+/** Loads the organization list for the global admin. Returns false when the page is reloading to fix the view. */
+async function resolveOrgView() {
+  const u = sessionUser();
+  if (!u.globalAdmin || !window.CompliQApi?.hasSession()) return true;
+  const pick = viewedOrgKey();
+  try {
+    ORG_VIEW.orgs = (await window.CompliQApi.request('/admin/organizations')).organizations || [];
+  } catch (err) {
+    console.warn('Organization list unavailable:', err?.message || err);
+    if (pick) { clearOrgView(); location.reload(); return false; }   // cannot view another org without the list
+    return true;
+  }
+  const ownKey = String(u.orgKey || '').toLowerCase();
+  ORG_VIEW.own = ORG_VIEW.orgs.find(o => o.orgKey === ownKey) || ORG_VIEW.orgs.find(o => o.isPlatform) || null;
+  ORG_VIEW.current = pick ? ORG_VIEW.orgs.find(o => o.orgKey === pick) || null : ORG_VIEW.own;
+  if (pick && !ORG_VIEW.current) { clearOrgView(); location.reload(); return false; }   // removed or unknown org
+  ORG_VIEW.other = !!(ORG_VIEW.current && ORG_VIEW.own && ORG_VIEW.current.id !== ORG_VIEW.own.id);
+  if (ORG_VIEW.other) ORG_FLEET_SYNC.readOnly = true;
+  renderOrgViewSelector();
+  return true;
+}
+
+function renderOrgViewSelector() {
+  const wrap = document.getElementById('org-view-wrap');
+  const sel = document.getElementById('org-view-select');
+  if (!wrap || !sel || !ORG_VIEW.orgs.length) return;
+  sel.innerHTML = ORG_VIEW.orgs.map(o =>
+    `<option value="${escHtml(o.orgKey)}">${escHtml(o.name)}${o === ORG_VIEW.own ? ' (yours)' : ''}</option>`).join('');
+  sel.value = ORG_VIEW.current?.orgKey || ORG_VIEW.own?.orgKey || '';
+  wrap.hidden = false;
+  wrap.classList.toggle('is-other', ORG_VIEW.other);
+  wrap.title = ORG_VIEW.other ? `Viewing ${ORG_VIEW.current.name} (read-only fleet records)` : 'Viewing your own organization';
+  sel.onchange = () => {
+    try {
+      if (sel.value === ORG_VIEW.own?.orgKey) clearOrgView();
+      else sessionStorage.setItem(ORG_VIEW_KEY, sel.value);
+    } catch (_) {}
+    location.reload();
+  };
+}
+
+/** `?org_id=<id>` while the global admin views another organization, otherwise ''. */
+function orgViewQuery() {
+  return ORG_VIEW.other ? `?org_id=${encodeURIComponent(ORG_VIEW.current.id)}` : '';
+}
+
+/** Name of the organization whose dashboard is shown (the viewed one for the global admin). */
+function currentOrgName() {
+  return ORG_VIEW.other ? ORG_VIEW.current.name : (sessionUser().org || '');
 }
 
 function isPlatformOrg() {
@@ -240,6 +312,12 @@ function saveDB(db) {
     localStorage.setItem(DB_KEY, JSON.stringify(db));
     return;
   }
+  if (ORG_VIEW.other) {
+    // The admin is looking at another organization: its fleet records are never written from here.
+    if (!ORG_VIEW.warned) showToast(`Viewing ${ORG_VIEW.current.name}: changes are not saved from here.`, 'error');
+    ORG_VIEW.warned = true;
+    return;
+  }
   writeOrgFleetCache(db);
   queueOrgFleetSave(db);
 }
@@ -269,6 +347,7 @@ function readOrgFleetCache() {
 }
 
 function writeOrgFleetCache(db) {
+  if (ORG_VIEW.other) return;   // never keep another organization's fleet in the admin's browser
   try { localStorage.setItem(orgScopedKey(DB_KEY), JSON.stringify(db)); }
   catch (err) { console.warn('Could not cache fleet data in this browser:', err); }
 }
@@ -291,7 +370,7 @@ function redirectToLogin() {
 async function loadOrgDB() {
   let db = null;
   try {
-    db = normalizeFleetDb(await window.CompliQApi.request(`/data/${DB_KEY}`));
+    db = normalizeFleetDb(await window.CompliQApi.request(`/data/${DB_KEY}${orgViewQuery()}`));
   } catch (err) {
     if (err?.status === 401 || !window.CompliQApi.hasSession()) {
       redirectToLogin();
@@ -302,7 +381,8 @@ async function loadOrgDB() {
     showToast(db ? 'Could not reach the server. Showing the copy saved in this browser.' : 'Could not load your fleet data from the server.', 'error');
   }
   db = db || emptyFleetDb();
-  try { await window.CompliQInspections?.mergeIntoFleet(db); }
+  const scope = ORG_VIEW.other ? { orgId: ORG_VIEW.current.id, orgName: ORG_VIEW.current.name } : null;
+  try { await window.CompliQInspections?.mergeIntoFleet(db, scope); }
   catch (err) { console.error('Could not merge inspection turbines:', err?.message || err); }
   tidyOrgFleetDb(db);
   writeOrgFleetCache(db);
@@ -533,7 +613,7 @@ async function loadOrgAnalytics(db) {
   ORG_INSP.analytics = [];
   if (!db.turbines.length || !window.CompliQApi?.hasSession()) return;
   try {
-    const [res, labels] = await Promise.all([window.CompliQApi.request('/analytics/anomalies'), orgClassLabels()]);
+    const [res, labels] = await Promise.all([window.CompliQApi.request(`/analytics/anomalies${orgViewQuery()}`), orgClassLabels()]);
     ORG_INSP.analytics = (res.defects || []).map(d => {
       const turbine = db.turbines.find(t => t.dbId === d.turbineId)
         || db.turbines.find(t => String(t.assetId || '').toUpperCase() === String(d.assetCode || '').toUpperCase());
@@ -7521,6 +7601,8 @@ function fitAnnotatedImage() {
 // 19. MAIN INIT
 // ══════════════════════════════════════════════════
 async function initApp() {
+  // Global admin: load the organization list and apply the "Viewing" choice before anything is rendered.
+  if (!(await resolveOrgView())) return;
   if (isPlatformOrg()) {
     STATE.db = loadDB();
   } else {

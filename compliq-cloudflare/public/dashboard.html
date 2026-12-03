@@ -23,7 +23,7 @@
   }
   </script>
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" crossorigin="anonymous" referrerpolicy="no-referrer">
-  <link rel="stylesheet" href="dashboard.css?v=spanFit2">
+  <link rel="stylesheet" href="dashboard.css?v=orgview1">
   <link rel="stylesheet" href="inspections-view.css?v=insp1">
 </head>
 <body>
@@ -64,6 +64,11 @@
       </div>
     </div>
     <div class="topbar-right">
+      <!-- Global admin only: which organization's dashboard is shown (dashboard.js resolveOrgView) -->
+      <label class="org-view-wrap" id="org-view-wrap" hidden>
+        <span>Viewing</span>
+        <select id="org-view-select" aria-label="Organization to view"></select>
+      </label>
       <div class="nl-search-wrap">
         <input type="text" id="nl-input" placeholder="Search" aria-label="Search">
       </div>
@@ -806,9 +811,9 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 <script src="api-config.js"></script>
 <script src="api.js?v=org1"></script>
-<script src="inspections-view.js?v=org1"></script>
-<script src="dashboard.js?v=org3"></script>
-<script src="report-generator.js?v=org3"></script>
+<script src="inspections-view.js?v=orgview1"></script>
+<script src="dashboard.js?v=orgview1"></script>
+<script src="report-generator.js?v=orgview1"></script>
 </body>
 </html>
 
