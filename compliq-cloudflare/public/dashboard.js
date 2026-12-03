@@ -7161,7 +7161,9 @@ function renderPocBboxOverlay(pt, turbine) {
       const on = !!(fid && selectedId === fid && (STATE.pocPopupBoxIndex == null || STATE.pocPopupBoxIndex === i));
       const pts = (box.poly || []).map(([x, y]) => `${(x * w).toFixed(1)},${(y * h).toFixed(1)}`).join(' ');
       const title = `${box.code || ''} ${finding?.finding || box.label || ''}`.trim();
-      return `<g class="bbox-hit${on ? ' is-on' : ''}" data-box="${i}" data-finding-id="${escHtml(fid)}" data-code="${escHtml(box.code || '')}" style="--finding:${col}">
+      // REUDE demo photos already have boxes painted in; other orgs' photos are clean, so draw the outline.
+      const drawn = isPlatformOrg() ? '' : ' is-drawn';
+      return `<g class="bbox-hit${drawn}${on ? ' is-on' : ''}" data-box="${i}" data-finding-id="${escHtml(fid)}" data-code="${escHtml(box.code || '')}" style="--finding:${col}">
         <polygon points="${pts}"><title>${escHtml(title)}</title></polygon>
       </g>`;
     }).join('');
