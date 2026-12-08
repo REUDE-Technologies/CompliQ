@@ -455,7 +455,7 @@ RGLayout.prototype.bullets = function (items, opts = {}) {
 
 /**
  * cols: [{ key, label, w (fraction of width), align }]
- * rows: [{ key: value, ..., _fill: { key: [r,g,b] }, _bold: { key: true } }]
+ * rows: [{ key: value, ..., _fill: { key: [r,g,b] } (severity category cells only), _bold: { key: true } }]
  */
 RGLayout.prototype.table = function (cols, rows, opts = {}) {
   const doc = this.doc;
@@ -473,13 +473,12 @@ RGLayout.prototype.table = function (cols, rows, opts = {}) {
     const h = Math.max(...heads.map(l => l.length)) * lh + pad * 2;
     /* Keep the header together with at least ~3 lines of the first row. */
     this.ensure(h + lh * 4 + pad * 2);
-    doc.setDrawColor(...RG.LINE);
+    /* Tables are black and white: bold black heading text, no background, black borders. */
+    doc.setDrawColor(0, 0, 0);
     doc.setLineWidth(0.5);
     cols.forEach((c, i) => {
-      /* Text colour and fill colour share one setting in jsPDF: set fill every time. */
-      doc.setFillColor(...(opts.headFill || RG.NAVY));
-      doc.rect(xs[i], this.y, widths[i], h, 'FD');
-      doc.setTextColor(255, 255, 255);
+      doc.rect(xs[i], this.y, widths[i], h, 'S');
+      doc.setTextColor(0, 0, 0);
       heads[i].forEach((line, j) => doc.text(line, xs[i] + pad, this.y + pad + size + j * lh));
     });
     this.y += h;
@@ -498,8 +497,9 @@ RGLayout.prototype.table = function (cols, rows, opts = {}) {
       drawHead();
     }
     cols.forEach((c, i) => {
-      const fill = row._fill?.[c.key] || opts.fill?.[c.key];
-      doc.setDrawColor(...RG.LINE);
+      /* Only severity category cells (row._fill) get a background colour. */
+      const fill = row._fill?.[c.key];
+      doc.setDrawColor(0, 0, 0);
       doc.setLineWidth(0.5);
       if (fill) {
         doc.setFillColor(...fill);
@@ -839,7 +839,7 @@ function rgOverall(L, sel, rows, sectionNo) {
       row._bold.side = true;
       return row;
     })()],
-    { size: 9.5, fill: Object.fromEntries([5, 4, 3, 2, 1].map(c => ['c' + c, rgSeverityFill(c)])) }
+    { size: 9.5 }
   );
 
   const byClass = {};
