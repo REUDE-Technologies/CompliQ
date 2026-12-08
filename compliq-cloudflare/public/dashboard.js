@@ -406,9 +406,11 @@ async function loadOrgDB() {
 async function loadAllOrgsDB() {
   const combined = emptyFleetDb();
   let nextId = 1;
-  for (const org of ORG_VIEW.orgs.filter(o => !o.isPlatform)) {
+  for (const org of ORG_VIEW.orgs) {
     let sub = null;
-    try {
+    // REUDE (platform org): only its real Inspection Studio turbines. Its fleet store is the hardcoded demo fleet,
+    // which "All organizations" leaves out.
+    if (!org.isPlatform) try {
       sub = normalizeFleetDb(await window.CompliQApi.request(`/data/${DB_KEY}?org_id=${encodeURIComponent(org.id)}`));
     } catch (err) {
       if (err?.status === 401) { redirectToLogin(); return null; }
@@ -424,7 +426,7 @@ async function loadAllOrgsDB() {
       combined.turbines.push({ ...t, id, orgName: org.name, orgId: org.id });
     });
     sub.defects.forEach(d => combined.defects.push({
-      ...d, id: `${org.orgKey}:${d.id}`, assetId: idMap.get(String(d.assetId)) ?? d.assetId, orgName: org.name
+      ...d, id: `${org.orgKey}:${d.id}`, srcId: String(d.id), assetId: idMap.get(String(d.assetId)) ?? d.assetId, orgName: org.name
     }));
     combined.manualRecords.push(...sub.manualRecords);
     combined.inspectionLogs.push(...sub.inspectionLogs);
@@ -663,7 +665,7 @@ async function loadOrgAnalytics(db) {
         || (!ORG_VIEW.all && db.turbines.find(t => String(t.assetId || '').toUpperCase() === String(d.assetCode || '').toUpperCase()));
       if (!turbine) return null;
       return {
-        id: `INSP-${d.id}`, assetId: turbine.id, type: labels[d.type] || d.type || 'Other',
+        id: `INSP-${d.id}`, rawId: String(d.id), assetId: turbine.id, type: labels[d.type] || d.type || 'Other',
         severity: Math.min(5, Math.max(1, Number(d.severity) || 1)),
         inspDate: String(d.inspDate || '').slice(0, 10), status: d.status || 'pending', source: 'inspection'
       };
@@ -698,9 +700,14 @@ function openClientsTab() {
   });
 }
 
+/** "70% Health", or "Not inspected" for an Inspection Studio turbine with no published inspection yet. */
+function healthText(t) {
+  return t?.notInspected ? 'Not inspected' : `${t?.health}% Health`;
+}
+
 function turbineLabel(t) {
   if (!t) return '';
-  const org = t.orgName ? ` · ${t.orgName}` : '';   // set only in "All organizations"
+  const org = ORG_VIEW.all && t.orgName ? ` · ${t.orgName}` : '';   // only in "All organizations" (saved data may carry orgName)
   if (t.name && t.assetId && String(t.name).startsWith(t.assetId)) return t.name + org;
   return `${t.assetId} — ${t.name}${org}`;
 }
@@ -869,14 +876,20 @@ function setupNav() {
 function renderMetrics() {
   const db = STATE.db;
   const count = db.turbines.length;
-  const avgHealth = count ? db.turbines.reduce((s,t) => s + t.health, 0) / count : 0;
+  // Turbines with no published inspection yet have no health to report: leave them out of the average.
+  const rated = db.turbines.filter(t => !t.notInspected);
+  const notInspected = count - rated.length;
+  const avgHealth = rated.length ? rated.reduce((s,t) => s + t.health, 0) / rated.length : 0;
   const totalAnomalies = db.turbines.reduce((s,t) => s + t.anomalies, 0);
   const avgCoverage = count ? db.turbines.reduce((s,t) => s + t.inspCoverage, 0) / count : 0;
 
   animateNumber('m-health', avgHealth.toFixed(1) + '%');
-  document.getElementById('m-health-sub').textContent = `${db.turbines.filter(t=>t.status==='normal').length} nominal, ${db.turbines.filter(t=>t.status!=='normal').length} flagged`;
+  document.getElementById('m-health-sub').textContent = `${rated.filter(t=>t.status==='normal').length} nominal, ${rated.filter(t=>t.status!=='normal').length} flagged`
+    + (notInspected ? `, ${notInspected} not inspected` : '');
   animateNumber('m-anomalies', totalAnomalies);
-  document.getElementById('m-anomalies-sub').textContent = `${db.defects.filter(d=>d.severity>=4).length} critical / high severity`;
+  // REUDE demo: its defect register. Other orgs: every finding (inspection findings + hand-entered defects).
+  const severe = (isPlatformOrg() ? db.defects : getAnalyticsDefects()).filter(d => Number(d.severity) >= 4).length;
+  document.getElementById('m-anomalies-sub').textContent = `${severe} critical / high severity`;
   animateNumber('m-coverage', avgCoverage.toFixed(0) + '%');
   document.getElementById('m-cov-sub').textContent = `${db.turbines.length} assets monitored`;
   const capacityMw = db.turbines.reduce((sum, turbine) => sum + (Number(turbine.power) || 0), 0);
@@ -1165,7 +1178,7 @@ function renderFleetGrid() {
         </div>
       </div>
       <div class="t-name">${t.assetId}</div>
-      <div class="t-health">${t.health}% Health</div>
+      <div class="t-health">${healthText(t)}</div>
       <div class="t-loc">${t.site}</div>
       ${canOpen ? '<button type="button" class="fleet-open-asset">Open asset</button>' : ''}
     `;
@@ -1344,8 +1357,8 @@ function showFleetTurbinePop(card, t) {
       <span>${escHtml([t.manufacturer, t.model].filter(Boolean).join(' '))}</span>
     </div>
     <div class="fleet-pop-health">
-      <span>${t.health}% Health</span>
-      <div class="hbar-bg"><div class="hbar-fill ${cls}" style="width:${Number(t.health) || 0}%"></div></div>
+      <span>${healthText(t)}</span>
+      <div class="hbar-bg"><div class="hbar-fill ${cls}" style="width:${t.notInspected ? 0 : Number(t.health) || 0}%"></div></div>
     </div>
     <p>${t.anomalies} anomalies</p>
     <p>${escHtml(t.location || t.site || '')}</p>
@@ -1395,8 +1408,8 @@ function renderAssetList(filter = 'all') {
         <p>${t.manufacturer} ${t.model}</p>
       </div>
       <div class="asset-health-col">
-        <span>${t.health}% Health</span>
-        <div class="hbar-bg"><div class="hbar-fill ${cls}" style="width:${t.health}%"></div></div>
+        <span>${healthText(t)}</span>
+        <div class="hbar-bg"><div class="hbar-fill ${cls}" style="width:${t.notInspected ? 0 : t.health}%"></div></div>
       </div>
       <div class="asset-anom ${anomClass}">${t.anomalies} anomalies</div>
       <div class="asset-loc">
@@ -5152,7 +5165,13 @@ function getAnalyticsDefects() {
     });
   }
   // Other orgs: findings from their latest published inspections (GET /api/analytics/anomalies).
-  if (!isPlatformOrg()) extra.push(...ORG_INSP.analytics);
+  if (!isPlatformOrg()) {
+    extra.push(...ORG_INSP.analytics);
+    // Some fleet stores hold copies of inspection findings (same detection ids). Count each finding once: keep the
+    // inspection's own row and drop the stored copy. Hand-entered defects (DEF-…) are never inspection ids.
+    const inspectionIds = new Set(ORG_INSP.analytics.map(d => d.rawId));
+    return base.filter(d => !inspectionIds.has(String(d.srcId ?? d.id))).concat(extra);
+  }
   return base.concat(extra);
 }
 
@@ -5184,7 +5203,7 @@ function syncAnalyticsFilterUi() {
     return;
   }
   bar.hidden = false;
-  if (nameEl) nameEl.textContent = `${turbine.assetId} · ${turbine.orgName ? turbine.orgName + ' · ' : ''}${turbine.site || turbine.location || ''}`.trim();
+  if (nameEl) nameEl.textContent = `${turbine.assetId} · ${ORG_VIEW.all && turbine.orgName ? turbine.orgName + ' · ' : ''}${turbine.site || turbine.location || ''}`.trim();
 }
 
 function applyAnalyticsFilter() {
@@ -5240,8 +5259,9 @@ function renderAnalyticsSummary() {
   if (!el) return;
   const turbines = STATE.db.turbines || [];
   const defects = getAnalyticsDefects();
-  const avgHealth = turbines.length
-    ? Math.round(turbines.reduce((s, t) => s + (Number(t.health) || 0), 0) / turbines.length)
+  const rated = turbines.filter(t => !t.notInspected);
+  const avgHealth = rated.length
+    ? Math.round(rated.reduce((s, t) => s + (Number(t.health) || 0), 0) / rated.length)
     : 0;
   const crit = defects.filter(d => Number(d.severity) >= 4).length;
   const warn = turbines.filter(t => t.status === 'warning' || t.status === 'critical').length;
@@ -5263,8 +5283,8 @@ function renderHealthChart() {
   const turbines = STATE.db.turbines || [];
   const selectedId = STATE.analyticsTurbineId;
   // "All organizations": two-line labels (code + organization), since codes like WTG-001 repeat across orgs.
-  const labels = turbines.map(t => (t.orgName ? [t.assetId, t.orgName] : t.assetId));
-  const data = turbines.map(t => Number(t.health) || 0);
+  const labels = turbines.map(t => (ORG_VIEW.all && t.orgName ? [t.assetId, t.orgName] : t.assetId));
+  const data = turbines.map(t => (t.notInspected ? null : Number(t.health) || 0));
 
   CHARTS.health = new Chart(canvas.getContext('2d'), {
     type: 'bar',
@@ -5297,7 +5317,7 @@ function renderHealthChart() {
               const hint = selectedId == null || Number(selectedId) !== Number(t.id)
                 ? 'Click to link the other charts'
                 : 'Click again to show all turbines';
-              return [`${t.site || ''} · ${t.status || ''}`.trim(), hint];
+              return [t.notInspected ? 'Not inspected yet (no published inspection)' : `${t.site || ''} · ${t.status || ''}`.trim(), hint];
             }
           }
         }
@@ -5690,21 +5710,24 @@ function processAIQuery(q) {
   const query = q.toLowerCase();
   const db = STATE.db;
 
+  // Same rules as the Analytics cards: health only for inspected turbines, findings from every source.
+  const rated = db.turbines.filter(t => !t.notInspected);
   if (query.includes('fleet') && query.includes('health')) {
-    const avg = db.turbines.reduce((s,t) => s+t.health, 0) / db.turbines.length;
+    const avg = rated.length ? rated.reduce((s,t) => s+t.health, 0) / rated.length : 0;
     return `Fleet health index: <strong>${avg.toFixed(1)}%</strong><br>${db.turbines.filter(t=>t.status==='critical').length} critical, ${db.turbines.filter(t=>t.status==='warning').length} advisory.`;
   }
   if (query.includes('critical') || (query.includes('defect') && (query.includes('sev') || query.includes('high')))) {
-    const crits = db.defects.filter(d => d.severity >= 4);
+    const crits = (isPlatformOrg() ? db.defects : getAnalyticsDefects()).filter(d => Number(d.severity) >= 4);
     if (!crits.length) return 'No critical or high-severity defects currently recorded. ✓';
     return `<strong>${crits.length} critical/high defects:</strong><br>` +
       crits.map(d => {
         const t = db.turbines.find(t2=>t2.id===d.assetId);
-        return `• ${d.id} — ${d.type} on ${t?.assetId} Blade ${d.blade} (SEV-${d.severity})`;
+        return `• ${d.id} — ${d.type} on ${t?.assetId}${d.blade ? ` Blade ${d.blade}` : ''} (SEV-${d.severity})`;
       }).join('<br>');
   }
   if (query.includes('lowest health') || query.includes('worst')) {
-    const worst = [...db.turbines].sort((a,b) => a.health - b.health)[0];
+    const worst = [...rated].sort((a,b) => a.health - b.health)[0];
+    if (!worst) return 'No inspected turbines yet.';
     return `Lowest health: <strong>${turbineLabel(worst)}</strong><br>Health: ${worst.health}% | Status: ${worst.status.toUpperCase()}<br>Anomalies: ${worst.anomalies}<br>Location: ${worst.location}`;
   }
   if (query.includes('turbine 3') || query.includes('wtg-003') || query.includes('gujarat')) {
