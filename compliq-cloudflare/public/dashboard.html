@@ -25,6 +25,7 @@
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" crossorigin="anonymous" referrerpolicy="no-referrer">
   <link rel="stylesheet" href="dashboard.css?v=orgview1">
   <link rel="stylesheet" href="inspections-view.css?v=insp1">
+  <link rel="stylesheet" href="clients-view.css?v=clients1">
 </head>
 <body>
 <canvas id="bg-canvas"></canvas>
@@ -115,6 +116,8 @@
       <button class="nav-item is-unavailable" data-tab="manual" type="button" aria-disabled="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg><span>Manual</span></button>
       <!-- Inspections: shown by dashboard.js to the REUDE platform admin only (all orgs, inspections-view.js) -->
       <button class="nav-item" data-tab="inspections" type="button" style="display:none"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg><span>Inspections</span></button>
+      <!-- Clients: organizations other than REUDE (clients-view.js); shown by dashboard.js -->
+      <button class="nav-item" data-tab="clients" type="button" style="display:none"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg><span>Clients</span></button>
       <button class="nav-item" id="admin-nav-btn" data-tab="admin" style="display:none"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg><span>Admin</span></button>
     </nav>
   </aside>
@@ -753,6 +756,11 @@
          VIEW: INSPECTIONS (published from CompliQ Inspection Studio; inspections-view.js, API photos)
     =========================================== -->
     <section class="view" id="view-inspections"><div id="insp-root"></div></section>
+
+    <!-- ==========================================
+         VIEW: CLIENTS (organizations other than REUDE: clients, each turbine's client and report cover photo)
+    =========================================== -->
+    <section class="view" id="view-clients"><div id="clients-root"></div></section>
   </main>
   </div><!-- /.app-body -->
 
@@ -811,9 +819,10 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 <script src="api-config.js"></script>
 <script src="api.js?v=org1"></script>
-<script src="inspections-view.js?v=orgview1"></script>
-<script src="dashboard.js?v=allorgs1"></script>
-<script src="report-generator.js?v=allorgs1"></script>
+<script src="inspections-view.js?v=clients1"></script>
+<script src="clients-view.js?v=clients1"></script>
+<script src="dashboard.js?v=clients1"></script>
+<script src="report-generator.js?v=clients1"></script>
 </body>
 </html>
 

@@ -52,6 +52,23 @@ every migration not yet applied). It adds turbine details (name, state, rotor, h
 approver on inspections, and the nacelle/tower columns (`component`, nullable blade/side) that stay empty until the
 ML team sends format 1.1 packages. Existing detections and reviews are kept.
 
+## Clients and the inspection report
+
+Organizations other than REUDE get a **Clients** tab on the dashboard. The organization's Administrator adds the
+companies it inspects turbines for (for example ABT, RAMCO). For each turbine published from the studio, roles that
+can save fleet data choose its client and upload the **report cover photo** (JPEG or PNG, up to 5 MB, stored in R2 at
+`org/<orgId>/turbines/<turbineId>/cover.<ext>`). Viewers see both but cannot change them.
+
+The inspection report of these organizations then shows:
+- on the cover, a `Client:` line under the report date, and the turbine's own photo in place of the template's photo
+  (scaled to fill the same area and centre-cropped, so any wide photo fits; without one the template photo stays);
+- a **Client** row on the details page;
+- the station photos without the text under them;
+- a findings table with only Station, Defect Class, Distance from Root, Severity and Recommendation.
+
+REUDE's own report is unchanged. **Migration `0003_clients.sql`** adds the `clients` table and the turbines'
+`client_id` and `cover_image_key` columns; run `npm run db:migrate:remote` before deploying this version.
+
 **Keys for the ML laptops** (give them privately; one set per laptop lets you revoke one without the others):
 - Account ID and the `compliq-db` database ID.
 - An API token: My Profile → API Tokens → custom token, **Account · D1 · Edit**, limited to this account.
@@ -74,7 +91,7 @@ npx wrangler login
 ```sh
 npx wrangler d1 create compliq-db           # copy the database_id it prints into wrangler.jsonc
 npx wrangler r2 bucket create compliq-files
-npm run db:migrate:remote                   # creates the tables (0001) and the inspection-tool columns (0002)
+npm run db:migrate:remote                   # creates the tables (0001), the inspection-tool columns (0002) and clients (0003)
 ```
 
 **3. Connect the G97 image bucket.** In the Cloudflare dashboard, open R2, find the bucket behind
@@ -215,5 +232,8 @@ Everything from the old server still works. New:
 | `GET /api/inspections/:id/points`, `GET /api/points/:id/image` | wind users |
 | `POST /api/inspections`, `PUT /api/inspections/:id/images/:code`, `POST /api/inspections/:id/complete` | Administrator, Fleet Operator, Maintenance Engineer |
 | `PATCH /api/detections/:id` | Administrator, Fleet Operator, Maintenance Engineer |
+| `GET /api/clients`, `GET /api/turbines/:id/cover` | wind users (own organization) |
+| `POST /api/clients` `{name}`, `PATCH`/`DELETE /api/clients/:id` | Administrator |
+| `PUT /api/turbines/:id/client` `{client_id}`, `PUT`/`DELETE /api/turbines/:id/cover` (raw JPEG/PNG body) | roles that can save fleet data |
 
-Permissions are in one place: `src/auth.ts` (`canReview`, `canWriteFleetData`).
+Permissions are in one place: `src/auth.ts` (`canReview`, `canWriteFleetData`, `canManageOrg`).

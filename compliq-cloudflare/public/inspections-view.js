@@ -343,6 +343,9 @@
   }
 
   // ---------------------------------------------------------------- fleet merge
+  // The turbine's client and whether it has a report cover photo (set on the dashboard's Clients page).
+  const clientFields = (t) => ({ clientId: t.client_id || null, clientName: t.client_name || '', hasCover: !!t.has_cover });
+
   /**
    * Turbines the ML engineer added in Inspection Studio live in D1. Add the ones missing from this organization's
    * fleet list (in memory; they are saved with the fleet the next time someone saves it), and bring the last
@@ -376,7 +379,7 @@
           blades: t.blade_serials || [], lastInspection: latest || '—', anomalies: t.defects || 0,
           status, health: t.worst_cat ? 100 - 10 * t.worst_cat : 100,
           inspCoverage: t.latest_image_count ? Math.round(100 * Math.min(t.latest_image_count, 240) / 240) : 0,
-          campaign: '—', source: 'inspection-studio'
+          campaign: '—', source: 'inspection-studio', ...clientFields(t)
         });
         continue;
       }
@@ -393,7 +396,7 @@
         inspCoverage: t.latest_image_count ? Math.round(100 * Math.min(t.latest_image_count, 240) / 240) : 0,
         lastInspection: latest || '—', campaign: '—', anomalies: t.defects || 0, defects: [],
         bladeCount: 3, blades: t.blade_serials || [], source: 'inspection-studio',
-        dbId: t.id, latestInspectionId: t.latest_inspection_id || null
+        dbId: t.id, latestInspectionId: t.latest_inspection_id || null, ...clientFields(t)
       });
       added++;
     }
