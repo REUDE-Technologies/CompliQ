@@ -194,6 +194,19 @@
       padding: 20px; margin-bottom: 20px; display: none;
     }
     .create-org-form.open { display: block; }
+    /* Fleet tab: edit other organizations' turbine details */
+    .fleet-toolbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
+    .fleet-toolbar select { padding: 9px 12px; border: 1.5px solid var(--border); border-radius: 8px; font-family: 'Outfit', sans-serif; font-size: 0.88rem; min-width: 260px; background: #fff; }
+    .fleet-table td, .fleet-table th { white-space: nowrap; }
+    .fleet-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .fleet-table .missing { color: #c2410c; }
+    .fleet-edit-row td { background: #f6fbfb; white-space: normal; }
+    .fleet-edit-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px 14px; padding: 6px 0 10px; }
+    .fleet-edit-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 0.74rem; font-weight: 700; color: #5a8a8f; }
+    .fleet-edit-grid input { padding: 8px 10px; border: 1.5px solid var(--border); border-radius: 7px; font-family: 'Outfit', sans-serif; font-size: 0.86rem; color: var(--text); }
+    .fleet-edit-grid input:focus { outline: none; border-color: var(--teal); }
+    .fleet-edit-actions { display: flex; gap: 10px; align-items: center; }
+    .fleet-edit-error { color: #dc2626; font-size: 0.8rem; font-weight: 600; }
     .create-org-form input {
       width: 100%; padding: 10px 14px; border: 1.5px solid var(--border);
       border-radius: 8px; font-family: 'Outfit',sans-serif; font-size: 0.88rem;
@@ -276,6 +289,7 @@
   <button class="tab-btn" onclick="switchTab('analytics')">📈 Analytics</button>
   <button class="tab-btn" onclick="switchTab('users')">👥 Users</button>
   <button class="tab-btn" onclick="switchTab('orgs')">🏢 Organizations</button>
+  <button class="tab-btn" onclick="switchTab('fleet')">🌬️ Fleet</button>
   <button class="tab-btn" onclick="switchTab('approvals')">⏳ Pending Approvals <span id="pending-badge" style="background:var(--teal);color:var(--deep);border-radius:20px;padding:1px 7px;font-size:0.7rem;margin-left:4px;font-weight:800;"></span></button>
 </nav>
 
@@ -682,6 +696,20 @@
   </section>
 
   <!-- ─────────────────────────
+       TAB: FLEET (turbine details of organizations other than REUDE)
+  ───────────────────────────── -->
+  <section class="tab-panel" id="tab-fleet">
+    <div class="section-heading">🌬️ Fleet details</div>
+    <div class="info-banner">Fix each turbine's location, megawatts and other details for an organization. REUDE Technologies is not listed: its fleet stays as it is. Changes show on the organization's dashboard the next time it loads.</div>
+    <div class="fleet-toolbar">
+      <label for="fleet-org-select" style="font-size:0.84rem;font-weight:700;color:var(--text);">Organization</label>
+      <select id="fleet-org-select" onchange="loadFleetTurbines(this.value)"></select>
+      <span id="fleet-status" style="font-size:0.8rem;color:#5a8a8f;"></span>
+    </div>
+    <div id="fleet-list"></div>
+  </section>
+
+  <!-- ─────────────────────────
        TAB 5: PENDING APPROVALS
   ───────────────────────────── -->
   <section class="tab-panel" id="tab-approvals">
@@ -808,7 +836,7 @@ function switchTab(tab) {
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
   document.getElementById('tab-'+tab).classList.add('active');
   const btns = document.querySelectorAll('.tab-btn');
-  const tabOrder = ['overview','access','analytics','users','orgs','approvals'];
+  const tabOrder = ['overview','access','analytics','users','orgs','fleet','approvals'];
   const idx = tabOrder.indexOf(tab);
   if (idx >= 0 && btns[idx]) {
     btns[idx].classList.add('active');
@@ -819,6 +847,7 @@ function switchTab(tab) {
   if (tab === 'analytics')  renderAnalytics();
   if (tab === 'users')      renderUsers();
   if (tab === 'orgs')       renderOrgs();
+  if (tab === 'fleet')      renderFleetTab();
   if (tab === 'approvals')  renderApprovals();
 }
 
@@ -1336,6 +1365,7 @@ function renderOrgs() {
     const members = users.filter(u => (u.orgKey || organizationKey(u.org)) === o.orgKey);
     const key = adminEsc(o.orgKey);
     const actions = `<button class="btn btn-teal" onclick="event.stopPropagation();viewOrgDashboard('${key}')">View dashboard</button>`
+      + (o.isPlatform ? '' : `<button class="btn" style="background:var(--bg);border:1.5px solid var(--border);" onclick="event.stopPropagation();openFleetTab('${key}')">Edit fleet</button>`)
       + (o.isPlatform ? '<span>Built-in</span>' : `<button class="btn btn-danger" onclick="event.stopPropagation();removeOrganization('${key}')">Remove organization</button>`);
     const stats = `${o.activeMembers}/${o.members} active member${o.members !== 1 ? 's' : ''} · ${o.turbines} turbine${o.turbines !== 1 ? 's' : ''} · ${o.inspectionsPublished} published inspection${o.inspectionsPublished !== 1 ? 's' : ''} · ${orgWhen(o.lastActivity)}`;
     return `
@@ -1359,6 +1389,150 @@ function renderOrgs() {
       </div>
     </div>`;
   }).join('');
+}
+
+/* ══════════════════════════════════════════════════
+   FLEET TAB: turbine details of other organizations (PATCH /api/admin/turbines/:id).
+   REUDE Technologies (the built-in organization) is never listed, and the server refuses its turbines too.
+══════════════════════════════════════════════════ */
+const ADMIN_FLEET = { orgId: '', turbines: [], editing: null };
+const FLEET_FIELDS = [
+  { key: 'name', label: 'Turbine name', type: 'text' },
+  { key: 'site', label: 'Site', type: 'text' },
+  { key: 'state', label: 'State', type: 'text' },
+  { key: 'latitude', label: 'Latitude (−90 to 90)', type: 'number', step: 'any' },
+  { key: 'longitude', label: 'Longitude (−180 to 180)', type: 'number', step: 'any' },
+  { key: 'rated_power_mw', label: 'Rated power (MW)', type: 'number', step: 'any' },
+  { key: 'rotor_diameter_m', label: 'Rotor diameter (m)', type: 'number', step: 'any' },
+  { key: 'hub_height_m', label: 'Hub height (m)', type: 'number', step: 'any' },
+  { key: 'blade_length_m', label: 'Blade length (m)', type: 'number', step: 'any' },
+  { key: 'manufacturer', label: 'Manufacturer', type: 'text' },
+  { key: 'model', label: 'Model', type: 'text' },
+  { key: 'commissioned_year', label: 'Commissioned year', type: 'number', step: '1' },
+];
+
+const fleetOrgs = () => ADMIN_ORGS.list.filter(o => !o.isPlatform);
+
+async function renderFleetTab(preferKey) {
+  if (!ADMIN_ORGS.loaded) await loadAdminOrgs();
+  const select = document.getElementById('fleet-org-select');
+  const orgs = fleetOrgs();
+  if (!orgs.length) {
+    select.innerHTML = '';
+    document.getElementById('fleet-list').innerHTML = '<div class="empty-state"><div class="emoji">🌬️</div>No other organizations yet.</div>';
+    return;
+  }
+  const wanted = orgs.find(o => o.orgKey === preferKey) || orgs.find(o => o.id === ADMIN_FLEET.orgId) || orgs[0];
+  select.innerHTML = orgs.map(o => `<option value="${adminEsc(o.id)}">${adminEsc(o.name)} (${o.turbines} turbine${o.turbines !== 1 ? 's' : ''})</option>`).join('');
+  select.value = wanted.id;
+  await loadFleetTurbines(wanted.id);
+}
+
+/** From the Organizations tab: open the Fleet tab on this organization. */
+function openFleetTab(orgKey) {
+  switchTab('fleet');
+  renderFleetTab(orgKey);
+}
+
+async function loadFleetTurbines(orgId) {
+  ADMIN_FLEET.orgId = orgId;
+  ADMIN_FLEET.editing = null;
+  const status = document.getElementById('fleet-status');
+  status.textContent = 'Loading…';
+  try {
+    const list = (await CompliQApi.request(`/turbines?org_id=${encodeURIComponent(orgId)}`)).turbines || [];
+    if (ADMIN_FLEET.orgId !== orgId) return;            // another organization was chosen meanwhile
+    ADMIN_FLEET.turbines = list.filter(t => String(t.org_id) === String(orgId));
+    status.textContent = '';
+  } catch (error) {
+    ADMIN_FLEET.turbines = [];
+    status.textContent = `Could not load turbines: ${error.message}`;
+  }
+  renderFleetList();
+}
+
+function fleetCell(v, suffix = '') {
+  return v === null || v === undefined || v === '' ? '<span class="missing">—</span>' : adminEsc(v) + suffix;
+}
+
+function renderFleetList() {
+  const box = document.getElementById('fleet-list');
+  const list = ADMIN_FLEET.turbines;
+  if (!list.length) {
+    box.innerHTML = '<div class="empty-state"><div class="emoji">🌬️</div>This organization has no turbines yet. Turbines are added in Inspection Studio.</div>';
+    return;
+  }
+  const head = '<tr><th>Turbine</th><th>Site</th><th>State</th><th>Latitude</th><th>Longitude</th><th>MW</th><th>Rotor (m)</th><th>Hub (m)</th><th>Blade (m)</th><th>Make / model</th><th>Year</th><th>Blade serials</th><th></th></tr>';
+  const rows = list.map(t => {
+    const id = adminEsc(t.id);
+    const row = `<tr>
+      <td><strong>${adminEsc(t.code)}</strong>${t.name && t.name !== t.code ? `<br><span style="font-size:0.76rem;color:#5a8a8f;">${adminEsc(t.name)}</span>` : ''}</td>
+      <td>${fleetCell(t.site)}</td><td>${fleetCell(t.state)}</td>
+      <td class="num">${fleetCell(t.latitude)}</td><td class="num">${fleetCell(t.longitude)}</td>
+      <td class="num">${fleetCell(t.rated_power_mw)}</td><td class="num">${fleetCell(t.rotor_diameter_m)}</td>
+      <td class="num">${fleetCell(t.hub_height_m)}</td><td class="num">${fleetCell(t.blade_length_m)}</td>
+      <td>${fleetCell([t.manufacturer, t.model].filter(Boolean).join(' '))}</td>
+      <td class="num">${fleetCell(t.commissioned_year)}</td>
+      <td>${fleetCell((t.blade_serials || []).join(', '))}</td>
+      <td><button class="btn btn-teal" onclick="editFleetTurbine('${id}')" ${ADMIN_FLEET.editing ? 'disabled' : ''}>Edit</button></td>
+    </tr>`;
+    if (ADMIN_FLEET.editing !== t.id) return row;
+    const serials = t.blade_serials || [];
+    const inputs = FLEET_FIELDS.map(f => `<label>${adminEsc(f.label)}<input data-field="${f.key}" type="${f.type}" ${f.step ? `step="${f.step}"` : ''} value="${adminEsc(t[f.key] ?? '')}" maxlength="120"></label>`).join('')
+      + ['A', 'B', 'C'].map((b, i) => `<label>Blade ${b} serial<input data-serial="${i}" type="text" value="${adminEsc(serials[i] ?? '')}" maxlength="60"></label>`).join('');
+    return row + `<tr class="fleet-edit-row"><td colspan="13">
+      <div style="font-size:0.84rem;font-weight:700;color:var(--text);margin-top:4px;">Edit ${adminEsc(t.code)} <span style="font-weight:500;color:#5a8a8f;">(the turbine code itself cannot change: inspection uploads use it)</span></div>
+      <div class="fleet-edit-grid" id="fleet-edit-form">${inputs}</div>
+      <div class="fleet-edit-actions">
+        <button class="btn btn-teal" id="fleet-save-btn" onclick="saveFleetTurbine('${id}')">Save</button>
+        <button class="btn" style="background:var(--bg);border:1.5px solid var(--border);" onclick="cancelFleetEdit()">Cancel</button>
+        <span class="fleet-edit-error" id="fleet-edit-error"></span>
+      </div></td></tr>`;
+  }).join('');
+  box.innerHTML = `<div class="table-card" style="overflow-x:auto;"><table class="fleet-table"><thead>${head}</thead><tbody>${rows}</tbody></table></div>`;
+}
+
+function editFleetTurbine(id) {
+  ADMIN_FLEET.editing = id;
+  renderFleetList();
+  document.querySelector('#fleet-edit-form input')?.focus();
+}
+
+function cancelFleetEdit() {
+  ADMIN_FLEET.editing = null;
+  renderFleetList();
+}
+
+async function saveFleetTurbine(id) {
+  const t = ADMIN_FLEET.turbines.find(x => x.id === id);
+  if (!t) return;
+  const form = document.getElementById('fleet-edit-form');
+  const error = document.getElementById('fleet-edit-error');
+  const body = {};
+  // Send only what changed; a blank box clears the value.
+  form.querySelectorAll('input[data-field]').forEach(input => {
+    const key = input.dataset.field;
+    const now = input.value.trim();
+    const was = t[key] === null || t[key] === undefined ? '' : String(t[key]);
+    if (input.type === 'number' ? (now === '' ? was !== '' : Number(now) !== Number(was) || was === '') : now !== was) body[key] = now;
+  });
+  const serials = [...form.querySelectorAll('input[data-serial]')].map(i => i.value.trim());
+  while (serials.length && !serials[serials.length - 1]) serials.pop();
+  if (serials.join('\u0001') !== (t.blade_serials || []).join('\u0001')) body.blade_serials = serials;
+  if (!Object.keys(body).length) { cancelFleetEdit(); return; }
+  const btn = document.getElementById('fleet-save-btn');
+  btn.disabled = true;
+  error.textContent = '';
+  try {
+    const saved = (await CompliQApi.request(`/admin/turbines/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) })).turbine;
+    Object.assign(t, saved);
+    ADMIN_FLEET.editing = null;
+    renderFleetList();
+    document.getElementById('fleet-status').textContent = `Saved ${t.code}.`;
+  } catch (e) {
+    error.textContent = e.message || 'Could not save.';
+    btn.disabled = false;
+  }
 }
 
 /** Previous list built in the browser; used only if GET /api/admin/organizations is unavailable. */
