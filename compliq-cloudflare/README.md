@@ -235,5 +235,6 @@ Everything from the old server still works. New:
 | `GET /api/clients`, `GET /api/turbines/:id/cover` | wind users (own organization) |
 | `POST /api/clients` `{name}`, `PATCH`/`DELETE /api/clients/:id` | Administrator |
 | `PUT /api/turbines/:id/client` `{client_id}`, `PUT`/`DELETE /api/turbines/:id/cover` (raw JPEG/PNG body) | roles that can save fleet data |
+| `PATCH /api/admin/turbines/:id` `{name, site, state, latitude, longitude, rated_power_mw, rotor_diameter_m, hub_height_m, blade_length_m, manufacturer, model, commissioned_year, blade_serials}` (only the fields sent; blank clears; not for REUDE Technologies' turbines) | global admin (admin console, Fleet tab) |
 
 Permissions are in one place: `src/auth.ts` (`canReview`, `canWriteFleetData`, `canManageOrg`).

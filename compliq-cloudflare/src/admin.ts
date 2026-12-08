@@ -271,3 +271,87 @@ admin.delete("/organizations/:orgKey", requireGlobalAdmin, async (c) => {
   return c.json({ success: true, organization: org!.name, removedUsers: counts!.users, revokedSessions: counts!.sessions,
     removedDataRecords: counts!.data });
 });
+
+// ---------- fleet details of another organization's turbines (global admin only; REUDE's turbines stay untouched) ----------
+// The dashboard reloads these columns from D1 on every visit, so this is where location, megawatts and the rest are fixed.
+const TURBINE_TEXT = { name: "Turbine name", site: "Site", state: "State", manufacturer: "Manufacturer", model: "Model" } as const;
+const TURBINE_NUMBERS = {
+  latitude: { label: "Latitude", min: -90, max: 90 },
+  longitude: { label: "Longitude", min: -180, max: 180 },
+  rated_power_mw: { label: "Rated power (MW)", min: 0, max: 50 },
+  rotor_diameter_m: { label: "Rotor diameter (m)", min: 0, max: 400 },
+  hub_height_m: { label: "Hub height (m)", min: 0, max: 300 },
+  blade_length_m: { label: "Blade length (m)", min: 0, max: 200 },
+} as const;
+
+/** A number field from the form: blank clears it (NULL), anything else must be a number inside the range. */
+function turbineNumber(v: unknown, f: { label: string; min: number; max: number }) {
+  if (v === null || v === undefined || String(v).trim() === "") return null;
+  const n = Number(String(v).trim());
+  if (!Number.isFinite(n) || n < f.min || n > f.max) fail(400, `${f.label} must be a number from ${f.min} to ${f.max}.`);
+  return n;
+}
+
+admin.patch("/turbines/:id", requireGlobalAdmin, async (c) => {
+  const db = c.env.DB;
+  const turbine = await db.prepare(
+    `SELECT t.id, t.org_id, t.code, o.name AS org_name, o.is_platform FROM turbines t JOIN organizations o ON o.id = t.org_id
+      WHERE t.id = ?`).bind(c.req.param("id")).first<{ id: string; org_id: string; code: string; org_name: string; is_platform: number }>();
+  if (!turbine) fail(404, "Turbine not found.");
+  if (turbine!.is_platform) fail(403, `Turbines of ${turbine!.org_name} are not edited here.`);
+  const body = await readJson(c);
+
+  // Only the fields sent are changed. The turbine code is not editable: inspection packages find the turbine by it.
+  const sets: string[] = [];
+  const binds: unknown[] = [];
+  for (const [col, label] of Object.entries(TURBINE_TEXT)) {
+    if (!(col in body)) continue;
+    const v = str(body[col], 121);
+    if (v.length > 120) fail(400, `${label} can be at most 120 characters.`);
+    sets.push(`${col} = ?`);
+    binds.push(v ? checkText(label, v) : null);
+  }
+  for (const [col, f] of Object.entries(TURBINE_NUMBERS)) {
+    if (!(col in body)) continue;
+    sets.push(`${col} = ?`);
+    binds.push(turbineNumber(body[col], f));
+  }
+  if ("commissioned_year" in body) {
+    const y = turbineNumber(body.commissioned_year, { label: "Commissioned year", min: 1980, max: new Date().getUTCFullYear() + 1 });
+    if (y !== null && !Number.isInteger(y)) fail(400, "Commissioned year must be a whole year, e.g. 2015.");
+    sets.push("commissioned_year = ?");
+    binds.push(y);
+  }
+
+  const stmts: D1PreparedStatement[] = [];
+  if (sets.length) stmts.push(db.prepare(`UPDATE turbines SET ${sets.join(", ")} WHERE id = ?`).bind(...binds, turbine!.id));
+  if ("blade_serials" in body) {
+    // Blade serials A, B, C (blades 1-3); a blank one is removed.
+    const serials = body.blade_serials;
+    if (!Array.isArray(serials) || serials.length > 3) fail(400, "Blade serials must be a list of up to 3 values (A, B, C).");
+    // The dashboard reads serials by position (first = A), so a blank blade cannot sit before a filled one.
+    const filled = (serials as unknown[]).map((s) => !!str(s, 61));
+    if (filled.some((f, i) => !f && filled.slice(i + 1).some(Boolean))) fail(400, "Fill blade serials in order: A, then B, then C.");
+    [0, 1, 2].forEach((i) => {                         // a blade left out of the list is removed too
+      const serial = str((serials as unknown[])[i], 61);
+      if (serial.length > 60) fail(400, `Blade ${"ABC"[i]} serial can be at most 60 characters.`);
+      if (serial) checkText(`Blade ${"ABC"[i]} serial`, serial);
+      stmts.push(serial
+        ? db.prepare(`INSERT INTO blades (turbine_id, blade, serial) VALUES (?, ?, ?)
+                        ON CONFLICT (turbine_id, blade) DO UPDATE SET serial = excluded.serial`).bind(turbine!.id, i + 1, serial)
+        : db.prepare("DELETE FROM blades WHERE turbine_id = ? AND blade = ?").bind(turbine!.id, i + 1));
+    });
+  }
+  if (!stmts.length) fail(400, "Nothing to change.");
+  stmts.push(db.prepare("INSERT INTO activity_events (org_id, user_id, type, detail_json) VALUES (?, ?, 'turbine_edited', ?)")
+    .bind(turbine!.org_id, c.get("user").id, JSON.stringify({ turbine: turbine!.code, fields: Object.keys(body) })));
+  await db.batch(stmts);                                  // one transaction
+
+  const row = await db.prepare(
+    `SELECT t.id, t.org_id, t.code, t.name, t.site, t.state, t.latitude, t.longitude, t.manufacturer, t.model,
+            t.blade_length_m, t.rotor_diameter_m, t.hub_height_m, t.rated_power_mw, t.commissioned_year,
+            (SELECT json_group_array(serial) FROM (SELECT serial FROM blades b WHERE b.turbine_id = t.id ORDER BY b.blade))
+              AS blade_serials
+       FROM turbines t WHERE t.id = ?`).bind(turbine!.id).first<Record<string, unknown>>();
+  return c.json({ turbine: { ...row, blade_serials: JSON.parse(String(row!.blade_serials ?? "[]")) } });
+});
