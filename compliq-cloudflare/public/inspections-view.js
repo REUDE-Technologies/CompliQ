@@ -376,7 +376,9 @@
           blades: t.blade_serials || [], lastInspection: latest || '—', anomalies: t.defects || 0,
           status, health: t.worst_cat ? 100 - 10 * t.worst_cat : 100,
           inspCoverage: t.latest_image_count ? Math.round(100 * Math.min(t.latest_image_count, 240) / 240) : 0,
-          campaign: '—', source: 'inspection-studio'
+          campaign: '—', source: 'inspection-studio',
+          // no published inspection yet: health is unknown (left out of the Fleet Health Index)
+          notInspected: !t.latest_inspection_id
         });
         continue;
       }
@@ -393,7 +395,8 @@
         inspCoverage: t.latest_image_count ? Math.round(100 * Math.min(t.latest_image_count, 240) / 240) : 0,
         lastInspection: latest || '—', campaign: '—', anomalies: t.defects || 0, defects: [],
         bladeCount: 3, blades: t.blade_serials || [], source: 'inspection-studio',
-        dbId: t.id, latestInspectionId: t.latest_inspection_id || null
+        dbId: t.id, latestInspectionId: t.latest_inspection_id || null,
+        notInspected: !t.latest_inspection_id
       });
       added++;
     }
