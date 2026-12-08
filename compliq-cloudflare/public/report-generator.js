@@ -2,7 +2,9 @@
    CompliQ – automatic inspection report (PDF)
 
    Page 1  = the REUDE template cover (reports/cover-template.pdf) with
-             this report's number, page count and dates written in.
+             this report's number, page count and dates written in;
+             for other organizations also the turbine's client and its
+             own cover photo (both set on the dashboard's Clients tab).
    Page 2+ = generated from what the user picked on the Report page:
              turbine, blades, sides, CAT categories and defect classes.
 
@@ -33,6 +35,9 @@ const RG = {
   TEAL: [15, 164, 175]
 };
 RG.W = RG.PAGE_W - RG.LEFT - RG.RIGHT;
+// The full-width photo on the template cover (points from the top of the page). A turbine's own cover photo is
+// drawn over it, scaled to fill and centre-cropped, so wide and tall photos both fit.
+RG.COVER_PHOTO = { left: 1, top: 326.4, right: 594.4, bottom: 708 };
 
 const RG_SIDE_ORDER = ['PS', 'SS', 'LE', 'TE'];
 const RG_CAT_NAMES = { 1: 'Cosmetic', 2: 'Minor', 3: 'Moderate', 4: 'Serious', 5: 'Critical' };
@@ -144,9 +149,11 @@ async function rgLogo() {
  * Writes this report's values on the REUDE template cover (RG.COVER_URL): the report number under
  * "INSPECTION REPORT", "Page 1 of N" and the date at the top right, and the "Report Number:" / "Report Date:" lines.
  * Positions follow the template (points from the top of the page). Ported from the CompliQ report project.
+ * Other organizations: a "Client:" line when the turbine has a client, and the turbine's cover photo (if any) in
+ * place of the template's photo.
  */
-async function rgFillCover(out, cover, { reportNo, totalPages }) {
-  const { StandardFonts, rgb } = window.PDFLib;
+async function rgFillCover(out, cover, { reportNo, totalPages, client = '', photo = null }) {
+  const { StandardFonts, rgb, pushGraphicsState, popGraphicsState, rectangle, clip, endPath } = window.PDFLib;
   const font = await out.embedFont(StandardFonts.Helvetica);
   const bold = await out.embedFont(StandardFonts.HelveticaBold);
   const H = cover.getHeight();
@@ -160,10 +167,48 @@ async function rgFillCover(out, cover, { reportNo, totalPages }) {
   for (const [str, f] of parts) { text(str, x, 70.44, f, 10); x += f.widthOfTextAtSize(str, 10); }
   const day = rgDate();
   text(day, right - bold.widthOfTextAtSize(day, 10), 87.14, bold, 10);
-  for (const [label, value, baseline] of [['Report Number: ', reportNo, 266.21], ['Report Date: ', rgLongDate(), 284.45]]) {
+  const lines = [['Report Number: ', reportNo, 266.21], ['Report Date: ', rgLongDate(), 284.45]];
+  if (client) lines.push(['Client: ', rgText(client), 302.69]);
+  for (const [label, value, baseline] of lines) {
     text(label, 72.02, baseline, font, 11);
     text(value, 72.02 + font.widthOfTextAtSize(label, 11), baseline, font, 11);
   }
+
+  if (photo) {
+    const img = photo.png ? await out.embedPng(photo.bytes) : await out.embedJpg(photo.bytes);
+    const B = RG.COVER_PHOTO;
+    const box = { x: B.left, y: H - B.bottom, w: B.right - B.left, h: B.bottom - B.top };
+    const scale = Math.max(box.w / img.width, box.h / img.height);
+    const w = img.width * scale;
+    const h = img.height * scale;
+    cover.pushOperators(pushGraphicsState(), rectangle(box.x, box.y, box.w, box.h), clip(), endPath());
+    cover.drawImage(img, { x: box.x + (box.w - w) / 2, y: box.y + (box.h - h) / 2, width: w, height: h });
+    cover.pushOperators(popGraphicsState());
+  }
+}
+
+/**
+ * Other organizations: the report turbine's client and cover photo (GET /api/turbines/:id/cover, fetched with the
+ * Bearer token). A photo that cannot load leaves the template's own photo in place.
+ */
+async function rgCoverExtras(t) {
+  if (rgIsPlatformOrg() || !t) return {};
+  const extras = { client: t.clientName || '' };
+  if (!t.hasCover || !t.dbId) return extras;
+  try {
+    const token = sessionStorage.getItem(window.CompliQApi?.tokenKey || 'compliq_api_token');
+    const base = String(window.COMPLIQ_API_BASE_URL || '').replace(/\/$/, '');
+    const res = await fetch(`${base}/api/turbines/${encodeURIComponent(t.dbId)}/cover`, {
+      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), 'X-Requested-With': 'compliq' },
+      credentials: 'same-origin'
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    extras.photo = { bytes, png: bytes[0] === 0x89 && bytes[1] === 0x50 };
+  } catch (err) {
+    console.warn('Cover photo could not be loaded:', err);
+  }
+  return extras;
 }
 
 /* ── what the user selected on the Report page ─────────────────── */
@@ -576,6 +621,7 @@ function rgDetailsPage(L, sel, rows, stations) {
     [{ key: 'k', label: '', w: 0.3 }, { key: 'v', label: '', w: 0.7 }],
     [
       { k: 'Company/ Organization', v: (t?.orgName || (typeof currentOrgName === 'function' ? currentOrgName() : session.org)) || 'xxxx' },
+      ...(!rgIsPlatformOrg() && t?.clientName ? [{ k: 'Client', v: t.clientName }] : []),
       { k: 'Location', v: t?.site ? `${t.site}, ${t.state || ''}`.replace(/,\s*$/, '') : (t?.location || '—') },
       { k: 'Wind turbine', v: `${t?.model || '—'}${t?.assetId ? ' (' + t.assetId + ')' : ''}` },
       { k: 'Blade-Serial #', v: serials || '—' },
@@ -657,16 +703,17 @@ function rgStationBlock(L, sel, side, index, findings, art) {
   const maxCat = Math.max(...findings.map(f => f.cat));
   const imgH = 140;
 
-  /* Text under the photos, measured first so the block never splits awkwardly. */
+  /* Text under the photos (REUDE only; other organizations' reports show just the photos and the findings table),
+     measured first so the block never splits awkwardly. */
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(9.5);
-  const notes = findings.map(f => {
+  const notes = !rgIsPlatformOrg() ? [] : findings.map(f => {
     const d = rgDistance(f, t);
     const code = findingCode(f) || f.code || '';
     return `${code ? code + ' – ' : ''}${rgTypeName(f)} | CAT ${f.cat} (${RG_CAT_NAMES[f.cat]})${f.verify ? ', verification required' : ''} | ${d.dist} from root (${d.radial} span) | ${f.cls}${f.count > 1 ? ` | ${f.count} marks` : ''}. Recommended action: ${SEVERITY_UI[f.cat]?.action || 'review'}.`;
   });
   const noteLines = notes.reduce((n, s) => n + doc.splitTextToSize(rgText(s), RG.W - 16).length, 0);
-  const blockH = 20 + 14 + imgH + 8 + noteLines * 13.8 + findings.length * 2 + 10;
+  const blockH = 20 + 14 + imgH + 8 + noteLines * 13.8 + notes.length * 2 + 10;
   L.ensure(Math.min(blockH, RG.BOTTOM - RG.TOP));
 
   const x0 = RG.LEFT;
@@ -724,7 +771,7 @@ function rgStationBlock(L, sel, side, index, findings, art) {
   }
   L.y += 14 + imgH + 6 + 6;
 
-  L.bullets(notes, { size: 9.5 });
+  if (notes.length) L.bullets(notes, { size: 9.5 });
   L.y += 6;
 }
 
@@ -733,8 +780,16 @@ function rgConsolidatedTable(L, sel, side, rows) {
   const sorted = rows.slice().sort((a, b) => (a.index - b.index) || (b.cat - a.cat));
   L.ensure(150);
   L.heading('', `Overall Findings – Consolidated ${SIDE_NAME[side] || side} Findings`, 3);
+  // Other organizations: Station, Defect Class, Distance, Severity and Recommendation only.
+  const short = !rgIsPlatformOrg();
   L.table(
-    [
+    short ? [
+      { key: 'st', label: 'Station', w: 0.14, align: 'center', bold: true },
+      { key: 'cls', label: 'Defect Class', w: 0.24 },
+      { key: 'dist', label: 'Distance from Root', w: 0.16, align: 'center' },
+      { key: 'sev', label: 'Severity', w: 0.16, align: 'center', bold: true },
+      { key: 'rec', label: 'Recommendation', w: 0.30 }
+    ] : [
       { key: 'st', label: 'Station', w: 0.09, align: 'center', bold: true },
       { key: 'id', label: 'ID', w: 0.06, align: 'center' },
       { key: 'cond', label: 'Observed Condition', w: 0.25 },
@@ -876,6 +931,7 @@ async function generatePDFReport() {
     if (!sel.turbine) throw new Error('No turbine selected');
     // Other orgs: the findings/boxes/photos must be the report turbine's own inspection.
     if (!rgIsPlatformOrg()) await activateOrgTurbine(sel.turbine.id);
+    const coverExtras = await rgCoverExtras(sel.turbine);
     const rows = rgFindings(sel);
     const g97 = isG97Turbine(sel.turbine);
     const multi = sel.blades.length > 1;
@@ -968,7 +1024,7 @@ async function generatePDFReport() {
       const [cover] = await out.copyPages(master, [0]);
       out.addPage(cover);
       (await out.copyPages(gen, gen.getPageIndices())).forEach(p => out.addPage(p));
-      await rgFillCover(out, out.getPage(0), { reportNo: rgReportNo(), totalPages: out.getPageCount() });
+      await rgFillCover(out, out.getPage(0), { reportNo: rgReportNo(), totalPages: out.getPageCount(), ...coverExtras });
       out.setTitle(`Inspection Report ${rgReportNo()} – ${rgBladesLabel(sel)}`);
       out.setAuthor('REUDE Technologies – CompliQ');
       bytes = await out.save();

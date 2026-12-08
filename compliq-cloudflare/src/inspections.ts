@@ -5,7 +5,7 @@ import { sha256 } from "./security";
 
 export const inspections = new Hono<Env>();
 for (const path of ["/classes", "/severity-levels", "/turbines", "/turbines/*", "/analytics/*", "/fleet/*", "/inspections",
-  "/inspections/*", "/points/*", "/detections/*"]) {
+  "/inspections/*", "/points/*", "/detections/*", "/clients", "/clients/*"]) {
   inspections.use(path, requireUser);
   // Blade inspections belong to the wind dashboard; solar accounts get 404 here.
   inspections.use(path, async (c, next) => {
@@ -45,7 +45,8 @@ inspections.get("/turbines", async (c) => {
   const { results } = await c.env.DB.prepare(
     `SELECT t.id, t.org_id, o.name AS org_name, t.code, t.name, t.site, t.state, t.latitude, t.longitude,
             t.manufacturer, t.model, t.blade_length_m, t.rotor_diameter_m, t.hub_height_m, t.rated_power_mw,
-            t.commissioned_year, t.status,
+            t.commissioned_year, t.status, t.client_id, cl.name AS client_name,
+            (t.cover_image_key IS NOT NULL) AS has_cover,
             (SELECT json_group_array(serial) FROM (SELECT serial FROM blades b WHERE b.turbine_id = t.id ORDER BY b.blade))
               AS blade_serials,
             li.id AS latest_inspection_id, li.inspection_date AS latest_inspection_date,
@@ -53,7 +54,8 @@ inspections.get("/turbines", async (c) => {
             (SELECT MAX(COALESCE(d.severity, d.severity_suggested)) FROM detections d
               WHERE d.inspection_id = li.id AND d.review_status != 'rejected') AS worst_cat,
             (SELECT COUNT(*) FROM detections d WHERE d.inspection_id = li.id AND d.review_status != 'rejected') AS defects
-       FROM turbines t JOIN organizations o ON o.id = t.org_id LEFT JOIN inspections li ON li.id = ${LATEST}
+       FROM turbines t JOIN organizations o ON o.id = t.org_id LEFT JOIN clients cl ON cl.id = t.client_id
+                        LEFT JOIN inspections li ON li.id = ${LATEST}
       WHERE (? IS NULL OR t.org_id = ?) ORDER BY o.name, t.code`).bind(org, org).all();
   return c.json({ turbines: results.map((t) => ({ ...t, blade_serials: JSON.parse(String(t.blade_serials ?? "[]")) })) });
 });

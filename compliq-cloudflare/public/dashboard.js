@@ -682,6 +682,24 @@ function canSeeInspectionsTab() {
   return user?.globalAdmin === true && !!window.CompliQApi?.hasSession();
 }
 
+/** Clients tab: one organization other than REUDE, read from the API (not "All organizations"). */
+function canSeeClientsTab() {
+  return !isPlatformOrg() && !ORG_VIEW.all && !!window.CompliQApi?.hasSession();
+}
+
+function openClientsTab() {
+  const turbines = STATE.db?.turbines || [];
+  window.CompliQClients?.open({
+    orgQuery: orgViewQuery(),
+    fleetOnly: turbines.filter(t => !t.dbId).map(t => t.assetId || t.name),
+    // Keep the fleet list (which the report reads) in step with changes made on the Clients tab.
+    onTurbine: (dbId, fields) => {
+      const t = turbines.find(x => String(x.dbId || '') === String(dbId));
+      if (t) Object.assign(t, fields);
+    }
+  });
+}
+
 /** "70% Health", or "Not inspected" for an Inspection Studio turbine with no published inspection yet. */
 function healthText(t) {
   return t?.notInspected ? 'Not inspected' : `${t?.health}% Health`;
@@ -798,7 +816,8 @@ const PAGE_TITLES = {
   ingest: ['Ingest Data', 'Upload drone imagery, thermal scans & telemetry'],
   manual: ['Manual Entry', 'Record turbine data, defects & inspection events'],
   analytics: ['Analytics', 'Fleet performance trends & defect analysis charts'],
-  inspections: ['Inspections', 'Drone inspections published from CompliQ Inspection Studio: blade map, photos and findings']
+  inspections: ['Inspections', 'Drone inspections published from CompliQ Inspection Studio: blade map, photos and findings'],
+  clients: ['Clients', 'Your clients, and the client and report cover photo of each turbine']
 };
 
 function activateTab(tab) {
@@ -806,6 +825,7 @@ function activateTab(tab) {
   const blocked = document.querySelector(`.nav-item[data-tab="${next}"]`);
   if (blocked && blocked.classList.contains('is-unavailable')) return;
   if (next === 'inspections' && !canSeeInspectionsTab()) return;
+  if (next === 'clients' && !canSeeClientsTab()) return;
   if (!STATE.db?.turbines?.length && (next === 'asset' || next === 'report')) {
     showToast('This organization has no turbines yet. Published inspections appear under Inspections.', 'error');
     return;
@@ -834,6 +854,7 @@ function activateTab(tab) {
     if (next === 'manual') populateManualSelects();
     if (next === 'ingest') populateIngestSelects();
     if (next === 'inspections') window.CompliQInspections?.open();
+    if (next === 'clients') openClientsTab();
   });
 }
 
@@ -7684,6 +7705,8 @@ async function initApp() {
   // Inspections (all orgs' published inspections, review controls) is for the REUDE platform admin only.
   const inspectionsNav = document.querySelector('.nav-item[data-tab="inspections"]');
   if (inspectionsNav && canSeeInspectionsTab()) inspectionsNav.style.display = '';
+  const clientsNav = document.querySelector('.nav-item[data-tab="clients"]');
+  if (clientsNav && canSeeClientsTab()) clientsNav.style.display = '';
   initFleetToolbar();
   initBgCanvas();
   setupNav();

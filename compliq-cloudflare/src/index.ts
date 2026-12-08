@@ -5,6 +5,7 @@ import { type Env, type Bindings, corsHeaders, sessionToken, userFromToken, isGl
 import { accounts } from "./accounts";
 import { admin } from "./admin";
 import { inspections } from "./inspections";
+import { clients } from "./clients";
 
 const app = new Hono<Env>();
 
@@ -30,6 +31,7 @@ app.use("*", async (c, next) => {
 app.route("/api", accounts);
 app.route("/api/admin", admin);
 app.route("/api", inspections);
+app.route("/api", clients); // after inspections: its sign-in and wind-sector checks cover /clients and /turbines/*
 app.all("/api/*", (c) => c.json({ error: "API route not found." }, 404));
 
 // Files that were public on Vercel but hold client data: now only for signed-in users.

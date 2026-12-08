@@ -34,6 +34,9 @@ export const canReview = (u: User) =>
 export const canWriteFleetData = (u: User) =>
   isGlobalAdmin(u) || ["Administrator", "Fleet Operator", "Maintenance Engineer", "Site Manager", "Editor"].includes(u.role);
 
+/** Manages the organization's own settings (e.g. its clients): its Administrator, or the global admin. */
+export const canManageOrg = (u: User) => isGlobalAdmin(u) || u.role === "Administrator";
+
 export const USER_SELECT = `SELECT u.*, o.org_key, o.name AS org_name, o.is_platform
                               FROM users u JOIN organizations o ON o.id = u.org_id`;
 
