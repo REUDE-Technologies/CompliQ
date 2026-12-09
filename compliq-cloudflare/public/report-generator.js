@@ -537,7 +537,7 @@ RGLayout.prototype.bullets = function (items, opts = {}) {
 
 /**
  * cols: [{ key, label, w (fraction of width), align }]
- * rows: [{ key: value, ..., _fill: { key: [r,g,b] } (severity category cells only), _bold: { key: true } }]
+ * rows: [{ key: value, ..., _fill: { key: [r,g,b] } (only the CAT cells of the Defect Classification table), _bold: { key: true } }]
  */
 RGLayout.prototype.table = function (cols, rows, opts = {}) {
   const doc = this.doc;
@@ -579,7 +579,7 @@ RGLayout.prototype.table = function (cols, rows, opts = {}) {
       drawHead();
     }
     cols.forEach((c, i) => {
-      /* Only severity category cells (row._fill) get a background colour. */
+      /* Tables are black and white; only the Defect Classification table's CAT cells (row._fill) are coloured. */
       const fill = row._fill?.[c.key];
       doc.setDrawColor(0, 0, 0);
       doc.setLineWidth(0.5);
@@ -890,8 +890,7 @@ function rgConsolidatedTable(L, sel, side, rows) {
         cls: r.cls,
         dist: d.dist,
         sev: `CAT ${r.cat}\n${RG_CAT_NAMES[r.cat]}`,
-        rec: SEVERITY_UI[r.cat]?.action || '',
-        _fill: { sev: rgSeverityFill(r.cat) }
+        rec: SEVERITY_UI[r.cat]?.action || ''
       };
     }),
     {}
