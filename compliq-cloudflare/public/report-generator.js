@@ -8,8 +8,13 @@
    Page 2+ = generated from what the user picked on the Report page:
              turbine, blades, sides, CAT categories and defect classes.
 
-   Needs: jsPDF (already loaded by dashboard.html), pdf-lib (loaded on
-   demand from a CDN), and the helpers defined in dashboard.js.
+   Needs: jsPDF (already loaded by dashboard.html), pdf-lib and its
+   fontkit (loaded on demand from a CDN), the Roboto files in fonts/,
+   and the helpers defined in dashboard.js.
+
+   Type: Roboto Regular and Bold only. 10 pt everywhere; 12 pt bold for
+   section titles (RG.SIZE / RG.TITLE). Falls back to Helvetica if the
+   font files cannot be loaded.
    ══════════════════════════════════════════════════════════════════ */
 
 const RG = {
@@ -22,6 +27,15 @@ const RG = {
     'https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js',
     'https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js'
   ],
+  // Lets pdf-lib embed Roboto for the text written onto the cover.
+  FONTKIT_URLS: [
+    'https://cdn.jsdelivr.net/npm/@pdf-lib/fontkit@1.1.1/dist/fontkit.umd.min.js',
+    'https://unpkg.com/@pdf-lib/fontkit@1.1.1/dist/fontkit.umd.min.js'
+  ],
+  // One typeface for the whole report (SIL Open Font License, fonts/OFL.txt).
+  FONT_URLS: { normal: 'fonts/Roboto-Regular.ttf', bold: 'fonts/Roboto-Bold.ttf' },
+  SIZE: 10,    // every text: paragraphs, tables, captions, header and footer, cover fields
+  TITLE: 12,   // section titles only (bold)
   PAGE_W: 595.28,
   PAGE_H: 841.89,
   LEFT: 56,
@@ -112,16 +126,71 @@ function rgSession() {
   catch (_) { return {}; }
 }
 
-function rgLoadScript(urls) {
-  if (window.PDFLib) return Promise.resolve(window.PDFLib);
+function rgLoadScript(urls, globalName = 'PDFLib') {
+  if (window[globalName]) return Promise.resolve(window[globalName]);
   return urls.reduce((chain, url) => chain.catch(() => new Promise((resolve, reject) => {
     const s = document.createElement('script');
     s.src = url;
     s.async = true;
-    s.onload = () => (window.PDFLib ? resolve(window.PDFLib) : reject(new Error('pdf-lib missing')));
+    s.onload = () => (window[globalName] ? resolve(window[globalName]) : reject(new Error(globalName + ' missing')));
     s.onerror = () => { s.remove(); reject(new Error('load failed: ' + url)); };
     document.head.appendChild(s);
   })), Promise.reject(new Error('start')));
+}
+
+/* ── report typeface (Roboto) ───────────────────────────────────── */
+
+/** jsPDF font family in use: 'Roboto' once rgUseFonts() has registered it, else the built-in Helvetica. */
+let RG_FONT = 'helvetica';
+let RG_FONT_FILES = null;   // { normal: ArrayBuffer, bold: ArrayBuffer }, fetched once per page load
+
+async function rgLoadFonts() {
+  if (!RG_FONT_FILES) {
+    const [normal, bold] = await Promise.all([RG.FONT_URLS.normal, RG.FONT_URLS.bold].map(async (url) => {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`Font ${url}: HTTP ${res.status}`);
+      return res.arrayBuffer();
+    }));
+    RG_FONT_FILES = { normal, bold };
+  }
+  return RG_FONT_FILES;
+}
+
+function rgBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+/** Registers Roboto Regular/Bold on this jsPDF document; keeps Helvetica if the files cannot be loaded. */
+async function rgUseFonts(doc) {
+  RG_FONT = 'helvetica';
+  try {
+    const files = await rgLoadFonts();
+    doc.addFileToVFS('Roboto-Regular.ttf', rgBase64(files.normal));
+    doc.addFont('Roboto-Regular.ttf', 'Roboto', 'normal');
+    doc.addFileToVFS('Roboto-Bold.ttf', rgBase64(files.bold));
+    doc.addFont('Roboto-Bold.ttf', 'Roboto', 'bold');
+    RG_FONT = 'Roboto';
+  } catch (err) {
+    console.warn('Report font unavailable, using Helvetica:', err);
+  }
+}
+
+/** Roboto Bold for the labels drawn on station photos (canvas); Arial if it cannot be loaded. */
+let RG_CANVAS_FONT = null;
+async function rgCanvasFont() {
+  if (RG_CANVAS_FONT) return RG_CANVAS_FONT;
+  try {
+    const face = new FontFace('CompliQReport', `url(${RG.FONT_URLS.bold})`, { weight: '700' });
+    document.fonts.add(await face.load());
+    RG_CANVAS_FONT = 'CompliQReport, Arial, sans-serif';
+  } catch (err) {
+    console.warn('Photo label font unavailable, using Arial:', err);
+    RG_CANVAS_FONT = 'Arial, sans-serif';
+  }
+  return RG_CANVAS_FONT;
 }
 
 async function rgFetchBitmap(url) {
@@ -154,24 +223,36 @@ async function rgLogo() {
  */
 async function rgFillCover(out, cover, { reportNo, totalPages, client = '', photo = null }) {
   const { StandardFonts, rgb, pushGraphicsState, popGraphicsState, rectangle, clip, endPath } = window.PDFLib;
-  const font = await out.embedFont(StandardFonts.Helvetica);
-  const bold = await out.embedFont(StandardFonts.HelveticaBold);
+  // Roboto like the rest of the report (needs fontkit); Helvetica if either cannot be loaded.
+  let font;
+  let bold;
+  try {
+    const [fontkit, files] = await Promise.all([rgLoadScript(RG.FONTKIT_URLS, 'fontkit'), rgLoadFonts()]);
+    out.registerFontkit(fontkit);
+    font = await out.embedFont(files.normal);
+    bold = await out.embedFont(files.bold);
+  } catch (err) {
+    console.warn('Cover font unavailable, using Helvetica:', err);
+    font = await out.embedFont(StandardFonts.Helvetica);
+    bold = await out.embedFont(StandardFonts.HelveticaBold);
+  }
+  const S = RG.SIZE;
   const H = cover.getHeight();
   const W = cover.getWidth();
   const text = (str, x, baseline, f, size, color = rgb(0, 0, 0)) => cover.drawText(str, { x, y: H - baseline, size, font: f, color });
   const right = 523.54;
 
-  text(reportNo, W / 2 - font.widthOfTextAtSize(reportNo, 10.5) / 2, 56.16, font, 10.5);
+  text(reportNo, W / 2 - font.widthOfTextAtSize(reportNo, S) / 2, 56.16, font, S);
   const parts = [['Page ', font], ['1', bold], [' of ', font], [String(totalPages), bold]];
-  let x = right - parts.reduce((w, [str, f]) => w + f.widthOfTextAtSize(str, 10), 0);
-  for (const [str, f] of parts) { text(str, x, 70.44, f, 10); x += f.widthOfTextAtSize(str, 10); }
+  let x = right - parts.reduce((w, [str, f]) => w + f.widthOfTextAtSize(str, S), 0);
+  for (const [str, f] of parts) { text(str, x, 70.44, f, S); x += f.widthOfTextAtSize(str, S); }
   const day = rgDate();
-  text(day, right - bold.widthOfTextAtSize(day, 10), 87.14, bold, 10);
+  text(day, right - bold.widthOfTextAtSize(day, S), 87.14, bold, S);
   const lines = [['Report Number: ', reportNo, 266.21], ['Report Date: ', rgLongDate(), 284.45]];
   if (client) lines.push(['Client: ', rgText(client), 302.69]);
   for (const [label, value, baseline] of lines) {
-    text(label, 72.02, baseline, font, 11);
-    text(value, 72.02 + font.widthOfTextAtSize(label, 11), baseline, font, 11);
+    text(label, 72.02, baseline, font, S);
+    text(value, 72.02 + font.widthOfTextAtSize(label, S), baseline, font, S);
   }
 
   if (photo) {
@@ -297,7 +378,7 @@ function rgDrawBox(ctx, box, w, h, color, label, scale = 1) {
   }
   if (label) {
     const fs = Math.max(12, Math.round(Math.max(w, h) * 0.018));
-    ctx.font = `bold ${fs}px Arial, sans-serif`;
+    ctx.font = `bold ${fs}px ${RG_CANVAS_FONT || 'Arial, sans-serif'}`;
     const tw = ctx.measureText(label).width + fs * 0.6;
     const ty = r.y - fs * 1.3 < 0 ? r.y + r.h : r.y - fs * 1.3;
     ctx.fillStyle = color;
@@ -403,11 +484,11 @@ RGLayout.prototype.ensure = function (h) {
 
 RGLayout.prototype.heading = function (num, title, level = 1, opts = {}) {
   const doc = this.doc;
-  const size = level === 1 ? 15 : (level === 2 ? 12.5 : 11);
+  const size = level === 1 ? RG.TITLE : RG.SIZE;   // section titles 12 pt bold; sub-headings 10 pt bold
   if (opts.newPage) this.newPage();
   else this.ensure(size * 3 + 40);
   if (level === 1 && this.y > RG.TOP) this.y += 6;
-  doc.setFont('helvetica', 'bold');
+  doc.setFont(RG_FONT, 'bold');
   doc.setFontSize(size);
   doc.setTextColor(0, 0, 0);
   const label = rgText(num ? `${num} ${title}` : title);
@@ -418,10 +499,10 @@ RGLayout.prototype.heading = function (num, title, level = 1, opts = {}) {
 
 RGLayout.prototype.paragraph = function (text, opts = {}) {
   const doc = this.doc;
-  const size = opts.size || 10;
+  const size = RG.SIZE;
   const lh = size * 1.45;
   const indent = opts.indent || 0;
-  doc.setFont('helvetica', opts.bold ? 'bold' : (opts.italic ? 'italic' : 'normal'));
+  doc.setFont(RG_FONT, opts.bold ? 'bold' : 'normal');   // one style family: no italics
   doc.setFontSize(size);
   doc.setTextColor(...(opts.color || [0, 0, 0]));
   const lines = doc.splitTextToSize(rgText(text), RG.W - indent);
@@ -435,17 +516,18 @@ RGLayout.prototype.paragraph = function (text, opts = {}) {
 
 RGLayout.prototype.bullets = function (items, opts = {}) {
   const doc = this.doc;
-  const size = opts.size || 10;
+  const size = RG.SIZE;
   const lh = size * 1.45;
+  const indent = opts.numbered && items.length > 9 ? 20 : 16;   // room for "10."
   items.forEach(item => {
-    doc.setFont('helvetica', 'normal');
+    doc.setFont(RG_FONT, 'normal');
     doc.setFontSize(size);
     doc.setTextColor(0, 0, 0);
-    const lines = doc.splitTextToSize(rgText(item), RG.W - 16);
+    const lines = doc.splitTextToSize(rgText(item), RG.W - indent);
     lines.forEach((line, i) => {
       this.ensure(lh);
       if (i === 0) doc.text(opts.numbered ? `${items.indexOf(item) + 1}.` : '•', RG.LEFT + 2, this.y + size);
-      doc.text(line, RG.LEFT + 16, this.y + size);
+      doc.text(line, RG.LEFT + indent, this.y + size);
       this.y += lh;
     });
     this.y += 2;
@@ -455,11 +537,11 @@ RGLayout.prototype.bullets = function (items, opts = {}) {
 
 /**
  * cols: [{ key, label, w (fraction of width), align }]
- * rows: [{ key: value, ..., _fill: { key: [r,g,b] } (severity category cells only), _bold: { key: true } }]
+ * rows: [{ key: value, ..., _fill: { key: [r,g,b] } (only the CAT cells of the Defect Classification table), _bold: { key: true } }]
  */
 RGLayout.prototype.table = function (cols, rows, opts = {}) {
   const doc = this.doc;
-  const size = opts.size || 8.8;
+  const size = RG.SIZE;
   const lh = size * 1.32;
   const pad = 4;
   const widths = cols.map(c => c.w * RG.W);
@@ -467,7 +549,7 @@ RGLayout.prototype.table = function (cols, rows, opts = {}) {
 
   const drawHead = () => {
     if (opts.noHead) return;
-    doc.setFont('helvetica', 'bold');
+    doc.setFont(RG_FONT, 'bold');
     doc.setFontSize(size);
     const heads = cols.map((c, i) => doc.splitTextToSize(rgText(c.label), widths[i] - pad * 2));
     const h = Math.max(...heads.map(l => l.length)) * lh + pad * 2;
@@ -487,7 +569,7 @@ RGLayout.prototype.table = function (cols, rows, opts = {}) {
   drawHead();
   rows.forEach(row => {
     const cells = cols.map((c, i) => {
-      doc.setFont('helvetica', row._bold?.[c.key] || c.bold ? 'bold' : 'normal');
+      doc.setFont(RG_FONT, row._bold?.[c.key] || c.bold ? 'bold' : 'normal');
       doc.setFontSize(size);
       return doc.splitTextToSize(rgText(row[c.key] ?? ''), widths[i] - pad * 2);
     });
@@ -497,7 +579,7 @@ RGLayout.prototype.table = function (cols, rows, opts = {}) {
       drawHead();
     }
     cols.forEach((c, i) => {
-      /* Only severity category cells (row._fill) get a background colour. */
+      /* Tables are black and white; only the Defect Classification table's CAT cells (row._fill) are coloured. */
       const fill = row._fill?.[c.key];
       doc.setDrawColor(0, 0, 0);
       doc.setLineWidth(0.5);
@@ -507,7 +589,7 @@ RGLayout.prototype.table = function (cols, rows, opts = {}) {
       } else {
         doc.rect(xs[i], this.y, widths[i], h, 'S');
       }
-      doc.setFont('helvetica', row._bold?.[c.key] || c.bold ? 'bold' : 'normal');
+      doc.setFont(RG_FONT, row._bold?.[c.key] || c.bold ? 'bold' : 'normal');
       doc.setFontSize(size);
       doc.setTextColor(...(row._color?.[c.key] || [0, 0, 0]));
       cells[i].forEach((line, j) => {
@@ -528,36 +610,36 @@ function rgStampPages(doc, logo, totalPages) {
   for (let i = 1; i <= n; i += 1) {
     doc.setPage(i);
     if (logo) doc.addImage(logo.data, 'PNG', 30, 18, 92, 92 / logo.ratio);
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(9.5);
+    doc.setFont(RG_FONT, 'normal');
+    doc.setFontSize(RG.SIZE);
     doc.setTextColor(...RG.RED);
     doc.text('Restricted', RG.PAGE_W / 2, 28, { align: 'center' });
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(11.5);
+    doc.setFont(RG_FONT, 'bold');
+    doc.setFontSize(RG.SIZE);
     doc.setTextColor(0, 0, 0);
     doc.text('INSPECTION REPORT', RG.PAGE_W / 2, 42, { align: 'center' });
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(9.5);
+    doc.setFont(RG_FONT, 'normal');
+    doc.setFontSize(RG.SIZE);
     doc.text(rgReportNo(), RG.PAGE_W / 2, 55, { align: 'center' });
     const right = RG.PAGE_W - RG.RIGHT;
     const pageNo = i + rgCoverPages();
-    doc.setFontSize(9);
-    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(RG.SIZE);
+    doc.setFont(RG_FONT, 'bold');
     const wTail = doc.getTextWidth(String(totalPages));
-    doc.setFont('helvetica', 'normal');
+    doc.setFont(RG_FONT, 'normal');
     const wOf = doc.getTextWidth(' of ');
-    doc.setFont('helvetica', 'bold');
+    doc.setFont(RG_FONT, 'bold');
     const wNum = doc.getTextWidth(String(pageNo));
-    doc.setFont('helvetica', 'normal');
+    doc.setFont(RG_FONT, 'normal');
     const wPage = doc.getTextWidth('Page ');
     let x = right - (wPage + wNum + wOf + wTail);
     doc.text('Page ', x, 70); x += wPage;
-    doc.setFont('helvetica', 'bold'); doc.text(String(pageNo), x, 70); x += wNum;
-    doc.setFont('helvetica', 'normal'); doc.text(' of ', x, 70); x += wOf;
-    doc.setFont('helvetica', 'bold'); doc.text(String(totalPages), x, 70);
+    doc.setFont(RG_FONT, 'bold'); doc.text(String(pageNo), x, 70); x += wNum;
+    doc.setFont(RG_FONT, 'normal'); doc.text(' of ', x, 70); x += wOf;
+    doc.setFont(RG_FONT, 'bold'); doc.text(String(totalPages), x, 70);
     doc.text(date, right, 83, { align: 'right' });
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(9.5);
+    doc.setFont(RG_FONT, 'normal');
+    doc.setFontSize(RG.SIZE);
     doc.setTextColor(...RG.RED);
     doc.text('Restricted', RG.PAGE_W / 2, RG.PAGE_H - 30, { align: 'center' });
   }
@@ -608,12 +690,12 @@ function rgDetailsPage(L, sel, rows, stations) {
   const doc = L.doc;
   const t = sel.turbine;
   const session = rgSession();
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(14);
+  doc.setFont(RG_FONT, 'bold');
+  doc.setFontSize(RG.TITLE);
   doc.setTextColor(0, 0, 0);
   doc.text('Inspection Report: ', RG.LEFT, L.y + 14);
   const w = doc.getTextWidth('Inspection Report: ');
-  doc.setFont('helvetica', 'normal');
+  doc.setFont(RG_FONT, 'normal');
   doc.text(rgReportNo(), RG.LEFT + w, L.y + 14);
   L.y += 30;
   const serials = ['A', 'B', 'C'].map(b => bladeSerial(b, t)).filter(Boolean).join(', ');
@@ -630,30 +712,31 @@ function rgDetailsPage(L, sel, rows, stations) {
       { k: 'Inspection date', v: rgInspectionDate(t) },
       { k: 'Report generated', v: `${rgLongDate()}${session.firstName ? ' by ' + [session.firstName, session.lastName].filter(Boolean).join(' ') : ''}` }
     ],
-    { noHead: true, size: 9.5 }
+    { noHead: true }
   );
   L.y += 6;
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(12);
+  doc.setFont(RG_FONT, 'bold');
+  doc.setFontSize(RG.TITLE);
   doc.text('Summary', RG.LEFT, L.y + 12);
   L.y += 24;
-  rgSummaryText(sel, rows, stations).forEach(p => L.paragraph(p, { size: 10, after: 8 }));
-  L.paragraph('Notice: Due to camera angles, stand-off distance and lighting, certain regions (root/collar, hub interface, trailing-edge faces, crack-like indications) could not be fully resolved. Additional defects in these areas cannot be ruled out.', { size: 9.5 });
+  rgSummaryText(sel, rows, stations).forEach(p => L.paragraph(p, { after: 8 }));
+  L.paragraph('Notice: Due to camera angles, stand-off distance and lighting, certain regions (root/collar, hub interface, trailing-edge faces, crack-like indications) could not be fully resolved. Additional defects in these areas cannot be ruled out.');
 
   /* Copyright box near the bottom of the page, as in the master report. */
-  const boxH = 64;
+  doc.setFont(RG_FONT, 'normal');
+  doc.setFontSize(RG.SIZE);
+  const txt = doc.splitTextToSize('Any and all images, visualizations, charts, diagrams, data collection, data synchronization patterns, and other materials contained in or displayed in this inspection report are protected by copyright. All such copyrights are exclusively owned and controlled by REUDE Technologies Private Limited.', RG.W - 12);
+  const lh = RG.SIZE * 1.45;
+  const boxH = 32 + (txt.length - 1) * lh + 10;
   const by = Math.max(L.y + 10, RG.BOTTOM - boxH - 10);
   if (by + boxH <= RG.BOTTOM) {
     doc.setDrawColor(0, 0, 0);
     doc.setLineWidth(0.7);
     doc.rect(RG.LEFT, by, RG.W, boxH);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(9);
-    doc.text('Copyright Notice', RG.LEFT + 6, by + 14);
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(8);
-    const txt = doc.splitTextToSize('Any and all images, visualizations, charts, diagrams, data collection, data synchronization patterns, and other materials contained in or displayed in this inspection report are protected by copyright. All such copyrights are exclusively owned and controlled by REUDE Technologies Private Limited.', RG.W - 12);
-    txt.forEach((line, i) => doc.text(line, RG.LEFT + 6, by + 30 + i * 10));
+    doc.setFont(RG_FONT, 'bold');
+    doc.text('Copyright Notice', RG.LEFT + 6, by + 15);
+    doc.setFont(RG_FONT, 'normal');
+    txt.forEach((line, i) => doc.text(line, RG.LEFT + 6, by + 32 + i * lh));
   }
 }
 
@@ -671,15 +754,15 @@ function rgScopeAndClassification(L, sel, rows) {
       { k: 'Defect classes', v: sel.classes.length ? sel.classes.join(', ') : 'None selected' },
       { k: 'Findings included', v: String(rows.length) }
     ],
-    { size: 9.5 }
+    {}
   );
 
   L.heading('2.', 'Defect Classification', 1);
   L.paragraph('Severity follows the DNV five-category scale used throughout CompliQ. Categories not selected in the report filters are marked as excluded.');
   L.table(
     [
-      { key: 'cat', label: 'Severity Class', w: 0.17, bold: true },
-      { key: 'cond', label: 'Description', w: 0.37 },
+      { key: 'cat', label: 'Severity Class', w: 0.2, bold: true },
+      { key: 'cond', label: 'Description', w: 0.34 },
       { key: 'act', label: 'Recommended Action', w: 0.31 },
       { key: 'inc', label: 'In this report', w: 0.15, align: 'center' }
     ],
@@ -690,7 +773,7 @@ function rgScopeAndClassification(L, sel, rows) {
       inc: sel.cats.includes(c) ? `Included (${rows.filter(r => r.cat === c).length})` : 'Excluded',
       _fill: { cat: rgSeverityFill(c) }
     })),
-    { size: 9 }
+    {}
   );
 }
 
@@ -705,15 +788,15 @@ function rgStationBlock(L, sel, side, index, findings, art) {
 
   /* Text under the photos (REUDE only; other organizations' reports show just the photos and the findings table),
      measured first so the block never splits awkwardly. */
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(9.5);
+  doc.setFont(RG_FONT, 'normal');
+  doc.setFontSize(RG.SIZE);
   const notes = !rgIsPlatformOrg() ? [] : findings.map(f => {
     const d = rgDistance(f, t);
     const code = findingCode(f) || f.code || '';
     return `${code ? code + ' – ' : ''}${rgTypeName(f)} | CAT ${f.cat} (${RG_CAT_NAMES[f.cat]})${f.verify ? ', verification required' : ''} | ${d.dist} from root (${d.radial} span) | ${f.cls}${f.count > 1 ? ` | ${f.count} marks` : ''}. Recommended action: ${SEVERITY_UI[f.cat]?.action || 'review'}.`;
   });
   const noteLines = notes.reduce((n, s) => n + doc.splitTextToSize(rgText(s), RG.W - 16).length, 0);
-  const blockH = 20 + 14 + imgH + 8 + noteLines * 13.8 + notes.length * 2 + 10;
+  const blockH = 20 + 16 + imgH + 8 + noteLines * RG.SIZE * 1.45 + notes.length * 2 + 10;
   L.ensure(Math.min(blockH, RG.BOTTOM - RG.TOP));
 
   const x0 = RG.LEFT;
@@ -721,23 +804,23 @@ function rgStationBlock(L, sel, side, index, findings, art) {
   doc.setDrawColor(...RG.LINE);
   doc.setLineWidth(0.6);
   doc.rect(x0, L.y, RG.W, 20);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(10);
+  doc.setFont(RG_FONT, 'bold');
+  doc.setFontSize(RG.SIZE);
   doc.setTextColor(0, 0, 0);
   doc.text(rgText(`${side} Station ${rgPoint(index)} — ${pct}% (${metres.toFixed(1)} m from root)`), x0 + 6, L.y + 13.5);
-  doc.setFont('helvetica', 'normal');
+  doc.setFont(RG_FONT, 'normal');
   doc.text(`${findings.length} finding(s) | max severity: CAT ${maxCat} · ${RG_CAT_NAMES[maxCat]}`, x0 + RG.W - 6, L.y + 13.5, { align: 'right' });
   L.y += 20;
 
   /* Column labels + photos */
   const mainW = art ? Math.min(RG.W * 0.56, imgH * art.ratio) : RG.W;
-  doc.rect(x0, L.y, RG.W, 14 + imgH + 6);
-  doc.setFont('helvetica', 'italic');
-  doc.setFontSize(8.5);
-  doc.text('Annotated View', x0 + mainW / 2, L.y + 10, { align: 'center' });
-  if (art?.crops.length) doc.text('Defect Detail Evidence', x0 + mainW + (RG.W - mainW) / 2, L.y + 10, { align: 'center' });
-  doc.line(x0, L.y + 14, x0 + RG.W, L.y + 14);
-  const iy = L.y + 17;
+  doc.rect(x0, L.y, RG.W, 16 + imgH + 6);
+  doc.setFont(RG_FONT, 'normal');
+  doc.setFontSize(RG.SIZE);
+  doc.text('Annotated View', x0 + mainW / 2, L.y + 11.5, { align: 'center' });
+  if (art?.crops.length) doc.text('Defect Detail Evidence', x0 + mainW + (RG.W - mainW) / 2, L.y + 11.5, { align: 'center' });
+  doc.line(x0, L.y + 16, x0 + RG.W, L.y + 16);
+  const iy = L.y + 19;
   if (art) {
     let dw = mainW - 6;
     let dh = dw / art.ratio;
@@ -751,27 +834,27 @@ function rgStationBlock(L, sel, side, index, findings, art) {
       art.crops.forEach(crop => {
         doc.addImage(crop.data, 'JPEG', cx, iy, cell, cell, undefined, 'FAST');
         if (crop.code) {
+          doc.setFont(RG_FONT, 'bold');
+          doc.setFontSize(RG.SIZE);
           doc.setFillColor(30, 30, 30);
-          doc.rect(cx, iy, Math.max(16, doc.getTextWidth(crop.code) + 6), 11, 'F');
-          doc.setFont('helvetica', 'bold');
-          doc.setFontSize(7.5);
+          doc.rect(cx, iy, Math.max(18, doc.getTextWidth(crop.code) + 6), 14, 'F');
           doc.setTextColor(255, 255, 255);
-          doc.text(crop.code, cx + 3, iy + 8);
+          doc.text(crop.code, cx + 3, iy + 10.5);
           doc.setTextColor(0, 0, 0);
         }
         cx += cell + 4;
       });
     }
   } else {
-    doc.setFont('helvetica', 'italic');
-    doc.setFontSize(9);
+    doc.setFont(RG_FONT, 'normal');
+    doc.setFontSize(RG.SIZE);
     doc.setTextColor(...RG.GREY);
     doc.text('Station photo could not be loaded for this report.', x0 + RG.W / 2, iy + imgH / 2, { align: 'center' });
     doc.setTextColor(0, 0, 0);
   }
-  L.y += 14 + imgH + 6 + 6;
+  L.y += 16 + imgH + 6 + 6;
 
-  if (notes.length) L.bullets(notes, { size: 9.5 });
+  if (notes.length) L.bullets(notes);
   L.y += 6;
 }
 
@@ -792,10 +875,10 @@ function rgConsolidatedTable(L, sel, side, rows) {
     ] : [
       { key: 'st', label: 'Station', w: 0.09, align: 'center', bold: true },
       { key: 'id', label: 'ID', w: 0.06, align: 'center' },
-      { key: 'cond', label: 'Observed Condition', w: 0.25 },
+      { key: 'cond', label: 'Observed Condition', w: 0.22 },
       { key: 'cls', label: 'Defect Class', w: 0.16 },
-      { key: 'dist', label: 'Dist. from Root', w: 0.12, align: 'center' },
-      { key: 'sev', label: 'Severity', w: 0.1, align: 'center', bold: true },
+      { key: 'dist', label: 'Dist. from Root', w: 0.11, align: 'center' },
+      { key: 'sev', label: 'Severity', w: 0.14, align: 'center', bold: true },
       { key: 'rec', label: 'Recommendation', w: 0.22 }
     ],
     sorted.map(r => {
@@ -807,11 +890,10 @@ function rgConsolidatedTable(L, sel, side, rows) {
         cls: r.cls,
         dist: d.dist,
         sev: `CAT ${r.cat}\n${RG_CAT_NAMES[r.cat]}`,
-        rec: SEVERITY_UI[r.cat]?.action || '',
-        _fill: { sev: rgSeverityFill(r.cat) }
+        rec: SEVERITY_UI[r.cat]?.action || ''
       };
     }),
-    { size: 8.6 }
+    {}
   );
 }
 
@@ -839,7 +921,7 @@ function rgOverall(L, sel, rows, sectionNo) {
       row._bold.side = true;
       return row;
     })()],
-    { size: 9.5 }
+    {}
   );
 
   const byClass = {};
@@ -872,7 +954,7 @@ function rgOverall(L, sel, rows, sectionNo) {
     const bladeBit = sel.blades.length > 1 ? `${bladeDisplayName(r.blade, t)} ` : '';
     return `${bladeBit}${r.surface} ${r.index ? rgPoint(r.index) : ''} ${findingCode(r) || r.code || ''} ${rgTypeName(r)} (CAT ${r.cat}, ${d.dist} from root): ${SEVERITY_UI[r.cat]?.action || 'review'}.`.replace(/\s+/g, ' ');
   }), { numbered: true });
-  if (rows.length > priority.length) L.paragraph(`${rows.length - priority.length} further finding(s) are listed in the consolidated tables above.`, { italic: true, size: 9 });
+  if (rows.length > priority.length) L.paragraph(`${rows.length - priority.length} further finding(s) are listed in the consolidated tables above.`);
   L.bullets([
     'Re-inspect the same stations in the next campaign so the progression of each finding can be compared.',
     'Observations are based on image analysis of UAV-captured imagery and are limited to visible surface features. They do not constitute certified defect classification or confirmation of structural damage.'
@@ -882,16 +964,16 @@ function rgOverall(L, sel, rows, sectionNo) {
 function rgTocPage(doc, toc, tocPage) {
   doc.setPage(tocPage);
   let y = RG.TOP;
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(15);
+  doc.setFont(RG_FONT, 'bold');
+  doc.setFontSize(RG.TITLE);
   doc.setTextColor(0, 0, 0);
-  doc.text('Table of Contents', RG.LEFT, y + 15);
-  y += 34;
+  doc.text('Table of Contents', RG.LEFT, y + 12);
+  y += 32;
   toc.forEach(entry => {
     if (y > RG.BOTTOM - 14) return;
     const indent = (entry.level - 1) * 14;
-    const size = entry.level === 1 ? 10.5 : 9.5;
-    doc.setFont('helvetica', entry.level === 1 ? 'bold' : 'normal');
+    const size = RG.SIZE;
+    doc.setFont(RG_FONT, entry.level === 1 ? 'bold' : 'normal');
     doc.setFontSize(size);
     const label = entry.label;
     const pageNo = String(entry.page + 1);
@@ -947,6 +1029,7 @@ async function generatePDFReport() {
     });
     const stationCount = Object.values(bySide).reduce((n, m) => n + m.size, 0);
 
+    await rgCanvasFont();   // photo labels are drawn in Roboto Bold
     /* Load photos one station at a time. */
     const art = {};      // `${blade}-${side}-${index}` -> rendered station
     if (g97) {
@@ -970,6 +1053,7 @@ async function generatePDFReport() {
     progress('Building PDF…');
     const { jsPDF } = window.jspdf;
     const doc = new jsPDF({ unit: 'pt', format: 'a4', compress: true });
+    await rgUseFonts(doc);
     const L = new RGLayout(doc);
     const logo = await rgLogo();
 
