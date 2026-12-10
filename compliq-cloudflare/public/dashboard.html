@@ -23,7 +23,7 @@
   }
   </script>
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" crossorigin="anonymous" referrerpolicy="no-referrer">
-  <link rel="stylesheet" href="dashboard.css?v=highlight1">
+  <link rel="stylesheet" href="dashboard.css?v=crossfilter1">
   <link rel="stylesheet" href="inspections-view.css?v=insp1">
   <link rel="stylesheet" href="clients-view.css?v=clients1">
 </head>
@@ -727,12 +727,13 @@
       </div>
       <div class="analytics-summary" id="analytics-summary" hidden></div>
       <div class="analytics-filter-bar" id="analytics-filter-bar" hidden>
-        <span class="analytics-filter-text">Showing linked data for <strong id="analytics-filter-name"></strong></span>
-        <button type="button" class="analytics-filter-clear" id="analytics-clear-filter">Show all turbines</button>
+        <span class="analytics-filter-text">Filtered by</span>
+        <span class="analytics-filter-chips" id="analytics-filter-chips"></span>
+        <button type="button" class="analytics-filter-clear" id="analytics-clear-filter">Clear all</button>
       </div>
       <div class="analytics-grid">
         <div class="panel analytics-panel">
-          <div class="panel-header"><h3>Fleet Health by Turbine</h3><span class="analytics-hint">Click a turbine to link the other charts</span></div>
+          <div class="panel-header"><h3>Fleet Health by Turbine</h3><span class="analytics-hint">Click a turbine, type or CAT to filter</span></div>
           <div class="panel-body chart-body">
             <canvas id="chart-health" aria-label="Fleet health bar chart"></canvas>
           </div>
@@ -821,7 +822,7 @@
 <script src="api.js?v=org1"></script>
 <script src="inspections-view.js?v=clients2"></script>
 <script src="clients-view.js?v=clients2"></script>
-<script src="dashboard.js?v=highlight1"></script>
+<script src="dashboard.js?v=crossfilter1"></script>
 <script src="report-generator.js?v=roboto2"></script>
 </body>
 </html>
