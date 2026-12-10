@@ -1677,6 +1677,12 @@ input[type=range] { width: 90px; accent-color: var(--c-teal); }
   min-height: 0;
   height: 100%;
   overflow: hidden;
+  transition: border-color 0.3s ease, box-shadow 0.3s ease;
+}
+/* "Fleet Health by Turbine" while a turbine is selected (dashboard.js syncHealthPanelLink) */
+.analytics-panel.is-linked {
+  border-color: rgba(15, 164, 175, 0.6);
+  box-shadow: 0 0 0 1px rgba(15, 164, 175, 0.35), 0 0 22px rgba(15, 164, 175, 0.28);
 }
 #view-analytics .analytics-panel.panel {
   min-height: 0;
