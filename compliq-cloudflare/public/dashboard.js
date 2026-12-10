@@ -765,7 +765,9 @@ let STATE = {
   pocPopupBoxIndex: null,
   assetEpoch: 0,
   activeTab: 'analytics',
-  analyticsTurbineId: null
+  analyticsTurbineId: null,
+  analyticsType: null,   // defect type picked on the donut
+  analyticsCat: null     // CAT 1-5 picked on the severity chart
 };
 
 let _profileFitRO = null;
@@ -890,7 +892,7 @@ function renderActionCard(findings) {
   animateNumber('m-anomalies', String(action));
   const sub = document.getElementById('m-anomalies-sub');
   if (sub) {
-    sub.textContent = !total ? 'No findings recorded'
+    sub.textContent = !total ? (analyticsFindingFilterOn() ? 'No findings match the filters' : 'No findings recorded')
       : `of ${fmt(total)} findings · ${fmt(total - action)} cosmetic or minor` + (serious ? ` · ${fmt(serious)} serious or critical` : '');
   }
   const icon = document.getElementById('m-anomalies')?.closest('.metric-card')?.querySelector('.metric-icon');
@@ -918,8 +920,9 @@ function renderMetrics() {
   else animateNumber('m-health', avgHealth.toFixed(1) + '%');
   document.getElementById('m-health-sub').textContent = `${rated.filter(t=>t.status==='normal').length} nominal, ${rated.filter(t=>t.status!=='normal').length} flagged`
     + (notInspected ? `, ${notInspected} not inspected` : '');
-  // The same findings the charts count (each inspection finding once, rejected ones left out).
-  renderActionCard(picked ? getLinkedAnalyticsDefects() : getAnalyticsDefects());
+  // The same findings the charts count (each inspection finding once, rejected ones left out), narrowed by the
+  // Analytics filters (turbine, defect type, CAT).
+  renderActionCard(getLinkedAnalyticsDefects());
   animateNumber('m-coverage', avgCoverage.toFixed(0) + '%');
   document.getElementById('m-cov-sub').textContent = `${db.turbines.length} assets monitored`;
   const capacityMw = turbines.reduce((sum, turbine) => sum + (Number(turbine.power) || 0), 0);
@@ -935,6 +938,8 @@ function renderMetrics() {
   }
 }
 
+const NUMBER_ANIM = {};   // element id -> running requestAnimationFrame id
+
 function animateNumber(id, target) {
   const el = document.getElementById(id);
   if (!el) return;
@@ -943,13 +948,15 @@ function animateNumber(id, target) {
   const duration = 1000;
   const start = performance.now();
   const from = 0;
+  cancelAnimationFrame(NUMBER_ANIM[id]);   // a newer value replaces one still counting up
   function tick(now) {
-    const progress = Math.min((now - start) / duration, 1);
+    // the first frame's timestamp can be a little earlier than `start`: clamp, or the number dips below zero
+    const progress = Math.max(0, Math.min((now - start) / duration, 1));
     const ease = 1 - Math.pow(1 - progress, 3);
     el.textContent = (from + (numVal - from) * ease).toFixed(numVal % 1 === 0 ? 0 : 1) + suffix;
-    if (progress < 1) requestAnimationFrame(tick);
+    if (progress < 1) NUMBER_ANIM[id] = requestAnimationFrame(tick);
   }
-  requestAnimationFrame(tick);
+  NUMBER_ANIM[id] = requestAnimationFrame(tick);
 }
 
 // ══════════════════════════════════════════════════
@@ -5212,20 +5219,48 @@ function analyticsSelectedTurbine() {
   return (STATE.db?.turbines || []).find(t => Number(t.id) === Number(id)) || null;
 }
 
-function getLinkedAnalyticsDefects() {
+/**
+ * Findings narrowed by the Analytics filters: the turbine (health chart), the defect type (donut) and the CAT
+ * (severity chart). `ignore` leaves one filter out, so the chart that owns a filter still shows every choice and
+ * highlights the picked one instead of collapsing to a single slice or bar.
+ */
+function getLinkedAnalyticsDefects(ignore) {
+  const turbine = ignore === 'turbine' ? null : analyticsSelectedTurbine();
+  const type = ignore === 'type' ? null : STATE.analyticsType;
+  const cat = ignore === 'cat' ? null : STATE.analyticsCat;
   const all = getAnalyticsDefects();
-  const turbine = analyticsSelectedTurbine();
-  if (!turbine) return all;
-  return all.filter(d => Number(d.assetId) === Number(turbine.id));
+  if (!turbine && type == null && cat == null) return all;
+  return all.filter(d =>
+    (!turbine || Number(d.assetId) === Number(turbine.id))
+    && (type == null || (d.type || 'Other') === type)
+    && (cat == null || Number(d.severity) === cat));
 }
 
-function healthBarColor(turbine, selectedId) {
-  if (selectedId == null || Number(turbine.id) === Number(selectedId)) return '#0FA4AF';
-  return 'rgba(15, 164, 175, 0.15)';
+function analyticsFindingFilterOn() {
+  return STATE.analyticsType != null || STATE.analyticsCat != null;
 }
 
-/* ── selected turbine glow on "Fleet Health by Turbine" ── */
-const HEALTH_GLOW = { k: 1, raf: 0 };
+/** Turbine ids that have at least one finding matching the type / CAT filters (null when neither is set). */
+function analyticsMatchingTurbineIds() {
+  if (!analyticsFindingFilterOn()) return null;
+  return new Set(getLinkedAnalyticsDefects('turbine').map(d => Number(d.assetId)));
+}
+
+function healthBarColor(turbine, selectedId, matchIds) {
+  const dim = 'rgba(15, 164, 175, 0.15)';
+  if (selectedId != null) return Number(turbine.id) === Number(selectedId) ? '#0FA4AF' : dim;
+  if (matchIds && !matchIds.has(Number(turbine.id))) return dim;   // no findings of the picked type / CAT
+  return '#0FA4AF';
+}
+
+/** '#RRGGBB' -> 'rgba(r, g, b, a)' */
+function hexAlpha(hex, a) {
+  const n = parseInt(String(hex).slice(1), 16);
+  return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${a})`;
+}
+
+/* ── glow on the selected bar (turbine on "Fleet Health", CAT on "Severity") ── */
+const BAR_GLOW = { health: { k: 1, raf: 0 }, severity: { k: 1, raf: 0 } };
 
 function analyticsSelectedIndex() {
   const id = STATE.analyticsTurbineId;
@@ -5233,66 +5268,99 @@ function analyticsSelectedIndex() {
   return (STATE.db?.turbines || []).findIndex(t => Number(t.id) === Number(id));
 }
 
-/** Chart.js plugin: redraws the selected turbine's bar with a teal glow and an outline. */
-const SELECTED_BAR_GLOW = {
-  id: 'selectedBarGlow',
-  afterDatasetsDraw(chart) {
-    const i = analyticsSelectedIndex();
-    const bar = i >= 0 ? chart.getDatasetMeta(0).data[i] : null;
-    if (!bar || chart.data.datasets[0].data[i] == null) return;
-    const { x, y, base, width } = bar.getProps(['x', 'y', 'base', 'width'], true);
-    const top = Math.min(y, base);
-    const h = Math.abs(base - y);
-    const left = x - width / 2;
-    const k = HEALTH_GLOW.k;
-    const ctx = chart.ctx;
-    ctx.save();
-    ctx.beginPath();
-    if (ctx.roundRect) ctx.roundRect(left, top, width, h, [5, 5, 0, 0]);
-    else ctx.rect(left, top, width, h);
-    ctx.shadowColor = `rgba(15, 164, 175, ${0.9 * k})`;
-    ctx.shadowBlur = 24 * k;
-    ctx.fillStyle = '#0FA4AF';
-    ctx.fill();
-    ctx.shadowBlur = 0;
-    ctx.lineWidth = 2;
-    ctx.strokeStyle = getChartTheme().light ? '#063235' : '#FFFFFF';
-    ctx.stroke();
-    ctx.restore();
-  }
-};
+function analyticsSelectedCatIndex() {
+  return STATE.analyticsCat == null ? -1 : STATE.analyticsCat - 1;
+}
 
-/** Short "pop" of the glow when a turbine is picked (about 300 ms, once). */
-function popHealthGlow() {
-  cancelAnimationFrame(HEALTH_GLOW.raf);
-  if (!CHARTS.health || analyticsSelectedIndex() < 0) { HEALTH_GLOW.k = 1; return; }
+/** Chart.js plugin factory: redraws the selected bar with a glow in its own colour and an outline. */
+function selectedBarGlow(key, selectedIndex, colorAt) {
+  return {
+    id: `selectedBarGlow_${key}`,
+    afterDatasetsDraw(chart) {
+      const i = selectedIndex();
+      const bar = i >= 0 ? chart.getDatasetMeta(0).data[i] : null;
+      if (!bar || !chart.data.datasets[0].data[i]) return;
+      const { x, y, base, width } = bar.getProps(['x', 'y', 'base', 'width']);   // current values: follows the grow animation
+      const top = Math.min(y, base);
+      const h = Math.abs(base - y);
+      const left = x - width / 2;
+      const k = BAR_GLOW[key].k;
+      const color = colorAt(i);
+      const ctx = chart.ctx;
+      ctx.save();
+      ctx.beginPath();
+      if (ctx.roundRect) ctx.roundRect(left, top, width, h, [5, 5, 0, 0]);
+      else ctx.rect(left, top, width, h);
+      ctx.shadowColor = hexAlpha(color, 0.9 * k);
+      ctx.shadowBlur = 24 * k;
+      ctx.fillStyle = color;
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = getChartTheme().light ? '#063235' : '#FFFFFF';
+      ctx.stroke();
+      ctx.restore();
+    }
+  };
+}
+
+const SELECTED_BAR_GLOW = selectedBarGlow('health', analyticsSelectedIndex, () => '#0FA4AF');
+const SEVERITY_COLORS = ['#B9D896', '#FACD96', '#F0A03C', '#E15A5F', '#AF373C'];
+const SELECTED_CAT_GLOW = selectedBarGlow('severity', analyticsSelectedCatIndex, i => SEVERITY_COLORS[i]);
+
+/** Short "pop" of the glow when a bar is picked (about 300 ms, once). `key` is the CHARTS entry. */
+function popBarGlow(key, selectedIndex) {
+  const g = BAR_GLOW[key];
+  cancelAnimationFrame(g.raf);
+  if (!CHARTS[key] || selectedIndex() < 0) { g.k = 1; return; }
   const start = performance.now();
   const step = (now) => {
     const p = Math.min(1, (now - start) / 300);
-    HEALTH_GLOW.k = 1 - Math.pow(1 - p, 3);
-    CHARTS.health?.draw();
-    if (p < 1) HEALTH_GLOW.raf = requestAnimationFrame(step);
+    g.k = 1 - Math.pow(1 - p, 3);
+    CHARTS[key]?.draw();   // the live chart: a theme switch or filter change may have rebuilt it
+    if (p < 1) g.raf = requestAnimationFrame(step);
   };
-  HEALTH_GLOW.k = 0;
-  HEALTH_GLOW.raf = requestAnimationFrame(step);
+  g.k = 0;
+  g.raf = requestAnimationFrame(step);
 }
 
+function popHealthGlow() {
+  popBarGlow('health', analyticsSelectedIndex);
+}
+
+/** Teal border glow on every chart panel whose filter is set. */
 function syncHealthPanelLink() {
-  document.getElementById('chart-health')?.closest('.analytics-panel')
-    ?.classList.toggle('is-linked', analyticsSelectedTurbine() != null);
+  const link = (id, on) => document.getElementById(id)?.closest('.analytics-panel')?.classList.toggle('is-linked', on);
+  link('chart-health', analyticsSelectedTurbine() != null);
+  link('chart-defects', STATE.analyticsType != null);
+  link('chart-severity', STATE.analyticsCat != null);
 }
 
+function analyticsCatLabel(cat) {
+  return `CAT ${cat} ${SEVERITY_UI[cat]?.name || ''}`.trim();
+}
+
+/** Filter bar: one removable chip per active filter, plus "Clear all". */
 function syncAnalyticsFilterUi() {
   const bar = document.getElementById('analytics-filter-bar');
-  const nameEl = document.getElementById('analytics-filter-name');
-  const turbine = analyticsSelectedTurbine();
+  const chipsEl = document.getElementById('analytics-filter-chips');
   if (!bar) return;
-  if (!turbine) {
-    bar.hidden = true;
-    return;
+  const turbine = analyticsSelectedTurbine();
+  const chips = [];
+  if (turbine) {
+    const where = `${ORG_VIEW.all && turbine.orgName ? turbine.orgName + ' · ' : ''}${turbine.site || turbine.location || ''}`.trim();
+    chips.push({ key: 'turbine', kind: 'Turbine', text: where ? `${turbine.assetId} · ${where}` : turbine.assetId });
   }
-  bar.hidden = false;
-  if (nameEl) nameEl.textContent = `${turbine.assetId} · ${ORG_VIEW.all && turbine.orgName ? turbine.orgName + ' · ' : ''}${turbine.site || turbine.location || ''}`.trim();
+  if (STATE.analyticsType != null) chips.push({ key: 'type', kind: 'Type', text: STATE.analyticsType });
+  if (STATE.analyticsCat != null) chips.push({ key: 'cat', kind: 'Severity', text: analyticsCatLabel(STATE.analyticsCat) });
+  bar.hidden = !chips.length;
+  if (!chipsEl) return;
+  chipsEl.innerHTML = chips.map(c =>
+    `<button type="button" class="analytics-chip" data-clear="${c.key}" title="Remove this filter">`
+    + `<span class="analytics-chip-kind">${c.kind}</span> ${escHtml(c.text)}<span class="analytics-chip-x" aria-hidden="true">×</span></button>`
+  ).join('');
+  const clear = document.getElementById('analytics-clear-filter');
+  if (clear) clear.hidden = chips.length < 2;
 }
 
 function applyAnalyticsFilter() {
@@ -5301,26 +5369,59 @@ function applyAnalyticsFilter() {
   if (CHARTS.health) {
     const turbines = STATE.db?.turbines || [];
     const sel = STATE.analyticsTurbineId;
-    CHARTS.health.data.datasets[0].backgroundColor = turbines.map(t => healthBarColor(t, sel));
+    const matchIds = analyticsMatchingTurbineIds();
+    CHARTS.health.data.datasets[0].backgroundColor = turbines.map(t => healthBarColor(t, sel, matchIds));
     CHARTS.health.update();
     popHealthGlow();
   }
   renderDefectPieChart();
   renderSeverityChart();
-  renderMetrics();   // cards follow the selected turbine
+  renderMetrics();   // cards follow the filters
+}
+
+function clearAnalyticsFilter(key) {
+  if (key === 'turbine' || key === 'all') STATE.analyticsTurbineId = null;
+  if (key === 'type' || key === 'all') STATE.analyticsType = null;
+  if (key === 'cat' || key === 'all') STATE.analyticsCat = null;
+  applyAnalyticsFilter();
 }
 
 function bindAnalyticsFilterBar() {
-  document.getElementById('analytics-clear-filter')?.addEventListener('click', () => {
-    if (STATE.analyticsTurbineId == null) return;
-    STATE.analyticsTurbineId = null;
-    applyAnalyticsFilter();
+  document.getElementById('analytics-clear-filter')?.addEventListener('click', () => clearAnalyticsFilter('all'));
+  document.getElementById('analytics-filter-chips')?.addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-clear]');
+    if (chip) clearAnalyticsFilter(chip.dataset.clear);
   });
 }
 
 function setAnalyticsTurbineFilter(id) {
   STATE.analyticsTurbineId = STATE.analyticsTurbineId === id ? null : id;
   applyAnalyticsFilter();
+}
+
+function setAnalyticsTypeFilter(type) {
+  STATE.analyticsType = STATE.analyticsType === type ? null : type;
+  applyAnalyticsFilter();
+}
+
+function setAnalyticsCatFilter(cat) {
+  STATE.analyticsCat = STATE.analyticsCat === cat ? null : cat;
+  applyAnalyticsFilter();
+  popBarGlow('severity', analyticsSelectedCatIndex);
+}
+
+/**
+ * The donut and severity charts are rebuilt when a filter changes. Chart.js repaints a chart after its own click
+ * handler returns, so a handler that rebuilds its chart runs the change just after the event instead.
+ */
+function afterChartEvent(fn) {
+  setTimeout(fn, 0);
+}
+
+/** Pointer cursor over clickable chart parts. */
+function chartPointerHover(evt, els) {
+  const target = evt?.native?.target;
+  if (target) target.style.cursor = els?.length ? 'pointer' : 'default';
 }
 
 function chartTooltipOpts(theme) {
@@ -5374,10 +5475,10 @@ function renderHealthChart() {
 
   const theme = getChartTheme();
   const turbines = STATE.db.turbines || [];
-  const selectedId = STATE.analyticsTurbineId;
   // "All organizations": two-line labels (code + organization), since codes like WTG-001 repeat across orgs.
   const labels = turbines.map(t => (ORG_VIEW.all && t.orgName ? [t.assetId, t.orgName] : t.assetId));
   const data = turbines.map(t => (t.notInspected ? null : Number(t.health) || 0));
+  const matchIds = analyticsMatchingTurbineIds();
 
   syncHealthPanelLink();
   const tickSelected = (ctx) => ctx.index === analyticsSelectedIndex();
@@ -5389,7 +5490,7 @@ function renderHealthChart() {
       datasets: [{
         label: 'Health Index (%)',
         data,
-        backgroundColor: turbines.map(t => healthBarColor(t, selectedId)),
+        backgroundColor: turbines.map(t => healthBarColor(t, STATE.analyticsTurbineId, matchIds)),
         borderWidth: 0,
         borderRadius: 5,
         barPercentage: 0.62
@@ -5398,10 +5499,7 @@ function renderHealthChart() {
     options: {
       responsive: true,
       maintainAspectRatio: false,
-      onHover: (evt, els) => {
-        const target = evt?.native?.target;
-        if (target) target.style.cursor = els?.length ? 'pointer' : 'default';
-      },
+      onHover: chartPointerHover,
       plugins: {
         legend: { display: false },
         tooltip: {
@@ -5410,10 +5508,17 @@ function renderHealthChart() {
             afterLabel: (ctx) => {
               const t = turbines[ctx.dataIndex];
               if (!t) return '';
-              const hint = selectedId == null || Number(selectedId) !== Number(t.id)
+              const selectedId = STATE.analyticsTurbineId;
+              const lines = [t.notInspected ? 'Not inspected yet (no published inspection)' : `${t.site || ''} · ${t.status || ''}`.trim()];
+              if (analyticsFindingFilterOn()) {
+                const n = getLinkedAnalyticsDefects('turbine').filter(d => Number(d.assetId) === Number(t.id)).length;
+                const what = [STATE.analyticsType, STATE.analyticsCat != null ? `CAT ${STATE.analyticsCat}` : null].filter(Boolean).join(' · ');
+                lines.push(`${n.toLocaleString('en-US')} ${what} finding${n === 1 ? '' : 's'}`);
+              }
+              lines.push(selectedId == null || Number(selectedId) !== Number(t.id)
                 ? 'Click to link the other charts'
-                : 'Click again to show all turbines';
-              return [t.notInspected ? 'Not inspected yet (no published inspection)' : `${t.site || ''} · ${t.status || ''}`.trim(), hint];
+                : 'Click again to show all turbines');
+              return lines;
             }
           }
         }
@@ -5442,10 +5547,7 @@ function renderHealthChart() {
       },
       onClick: (_e, activeEl) => {
         if (!activeEl?.length) {
-          if (STATE.analyticsTurbineId != null) {
-            STATE.analyticsTurbineId = null;
-            applyAnalyticsFilter();
-          }
+          if (STATE.analyticsTurbineId != null) clearAnalyticsFilter('turbine');
           return;
         }
         const turbine = turbines[activeEl[0].index];
@@ -5455,50 +5557,112 @@ function renderHealthChart() {
   });
 }
 
+/** Doughnut plugin: the total (or the picked type's count) in the middle of the ring. */
+const DONUT_CENTER_TOTAL = {
+  id: 'donutCenterTotal',
+  afterDatasetsDraw(chart) {
+    const arc = chart.getDatasetMeta(0).data[0];
+    const info = chart.$centerTotal;
+    if (!arc || !info) return;
+    const { x, y, innerRadius } = arc.getProps(['x', 'y', 'innerRadius'], true);
+    if (!innerRadius || innerRadius < 22) return;
+    const theme = getChartTheme();
+    const ctx = chart.ctx;
+    const valueSize = Math.max(14, Math.min(30, Math.round(innerRadius * 0.42)));
+    const labelSize = Math.max(9, Math.min(13, Math.round(innerRadius * 0.17)));
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = theme.legend;
+    ctx.font = `800 ${valueSize}px Outfit, sans-serif`;
+    ctx.fillText(info.value, x, y - labelSize * 0.55);
+    ctx.fillStyle = theme.tick;
+    // long type names: shrink a little first, then shorten with an ellipsis
+    let label = info.label;
+    let size = labelSize;
+    const maxW = innerRadius * 1.75;
+    ctx.font = `600 ${size}px Outfit, sans-serif`;
+    while (size > 9 && ctx.measureText(label).width > maxW) ctx.font = `600 ${--size}px Outfit, sans-serif`;
+    while (label.length > 4 && ctx.measureText(label).width > maxW) label = label.slice(0, -2) + '…';
+    ctx.fillText(label, x, y + valueSize * 0.55);
+    ctx.restore();
+  }
+};
+
 function renderDefectPieChart() {
   const canvas = document.getElementById('chart-defects');
   if (!canvas) return;
   if (CHARTS.defects) CHARTS.defects.destroy();
 
   const theme = getChartTheme();
+  const picked = STATE.analyticsType;
   const types = {};
-  getLinkedAnalyticsDefects().forEach(d => {
+  // every type stays on the ring; the picked one is highlighted (turbine and CAT filters still apply)
+  getLinkedAnalyticsDefects('type').forEach(d => {
     const key = d.type || 'Other';
     types[key] = (types[key] || 0) + 1;
   });
+  if (picked != null && !(picked in types)) types[picked] = 0;   // keep the picked type visible at 0
 
   const tealRamp = ['#226876', '#348088', '#12A0AA', '#4EC4CC', '#7ED3DA'];
   const shadeOrder = [0, 3, 1, 4, 2];
   let labels = Object.keys(types).sort((a, b) => types[b] - types[a]);
   let data = labels.map(t => types[t]);
-  let backgroundColors = labels.map((_, i) => tealRamp[shadeOrder[i % shadeOrder.length]]);
-  if (!labels.length) {
+  let baseColors = labels.map((_, i) => tealRamp[shadeOrder[i % shadeOrder.length]]);
+  const total = data.reduce((a, b) => a + b, 0);
+  const empty = !total && picked == null;
+  if (empty) {
     labels = ['No findings'];
     data = [1];
-    backgroundColors = [theme.light ? 'rgba(6,50,53,0.12)' : 'rgba(175,221,229,0.16)'];
+    baseColors = [theme.light ? '#D5DFE0' : '#1E4D52'];
   }
+  const isPicked = (i) => picked != null && labels[i] === picked;
+  const colors = baseColors.map((c, i) => (picked == null || isPicked(i) ? c : hexAlpha(c, 0.22)));
+  const legendText = (i) => (picked == null || isPicked(i) ? theme.legend : (theme.light ? 'rgba(6, 50, 53, 0.4)' : 'rgba(232, 244, 245, 0.4)'));
+
+  const fmt = n => Number(n).toLocaleString('en-US');
+  const pickedCount = picked != null ? (types[picked] || 0) : 0;
+  const center = empty ? { value: '0', label: 'findings' }
+    : picked != null ? { value: fmt(pickedCount), label: picked }
+    : { value: fmt(total), label: total === 1 ? 'finding' : 'findings' };
 
   CHARTS.defects = new Chart(canvas.getContext('2d'), {
     type: 'doughnut',
+    plugins: [DONUT_CENTER_TOTAL],
     data: {
       labels,
       datasets: [{
         data,
-        backgroundColor: backgroundColors,
+        backgroundColor: colors,
         borderWidth: 0,
         hoverBorderWidth: 0,
         borderColor: 'transparent',
         hoverBorderColor: 'transparent',
+        offset: labels.map((_, i) => (isPicked(i) ? 12 : 0)),
         hoverOffset: 6
       }]
     },
     options: {
       responsive: true,
       maintainAspectRatio: false,
-      cutout: '52%',
+      cutout: '58%',
+      layout: { padding: 8 },
+      onHover: (evt, els) => chartPointerHover(evt, empty ? [] : els),
+      onClick: (_e, els) => {
+        if (empty) return;
+        if (!els?.length) {
+          if (picked != null) afterChartEvent(() => clearAnalyticsFilter('type'));
+          return;
+        }
+        const type = labels[els[0].index];
+        afterChartEvent(() => setAnalyticsTypeFilter(type));
+      },
       plugins: {
         legend: {
           position: window.innerWidth < 720 ? 'bottom' : 'right',
+          onClick: (_e, item) => { if (!empty) afterChartEvent(() => setAnalyticsTypeFilter(labels[item.index])); },
+          onHover: (evt) => { if (!empty && evt?.native?.target) evt.native.target.style.cursor = 'pointer'; },
+          onLeave: (evt) => { if (evt?.native?.target) evt.native.target.style.cursor = 'default'; },
           labels: {
             color: theme.legend,
             font: { family: 'Outfit', size: theme.font.legend, weight: '500' },
@@ -5507,11 +5671,11 @@ function renderDefectPieChart() {
             padding: 12,
             generateLabels: (chart) => {
               const ds = chart.data.datasets[0];
-              const total = ds.data.reduce((a, b) => a + b, 0) || 1;
               return chart.data.labels.map((label, i) => ({
-                text: `${label}  ${ds.data[i]} (${Math.round(ds.data[i] / total * 100)}%)`,
+                text: empty ? label : `${label}  ${fmt(ds.data[i])} (${Math.round(ds.data[i] / (total || 1) * 100)}%)`,
                 fillStyle: ds.backgroundColor[i],
                 strokeStyle: ds.backgroundColor[i],
+                fontColor: legendText(i),   // Chart.js v4 needs the text colour on custom legend items
                 lineWidth: 0,
                 hidden: false,
                 index: i
@@ -5521,17 +5685,19 @@ function renderDefectPieChart() {
         },
         tooltip: {
           ...chartTooltipOpts(theme),
+          enabled: !empty,
           callbacks: {
             label: (ctx) => {
-              const total = ctx.dataset.data.reduce((a, b) => a + b, 0) || 1;
               const n = ctx.raw || 0;
-              return ` ${ctx.label}: ${n}  (${Math.round(n / total * 100)}%)`;
-            }
+              return ` ${ctx.label}: ${fmt(n)}  (${Math.round(n / (total || 1) * 100)}%)`;
+            },
+            afterLabel: (ctx) => (isPicked(ctx.dataIndex) ? 'Click again to show all types' : 'Click to filter by this type')
           }
         }
       }
     }
   });
+  CHARTS.defects.$centerTotal = center;
 }
 
 function renderSeverityChart() {
@@ -5540,22 +5706,26 @@ function renderSeverityChart() {
   if (CHARTS.severity) CHARTS.severity.destroy();
 
   const theme = getChartTheme();
+  const picked = STATE.analyticsCat;
   const sevCounts = [0, 0, 0, 0, 0];
-  getLinkedAnalyticsDefects().forEach(d => {
+  // every CAT stays on the chart; the picked one is highlighted (turbine and type filters still apply)
+  getLinkedAnalyticsDefects('cat').forEach(d => {
     const s = Number(d.severity);
     if (s >= 1 && s <= 5) sevCounts[s - 1]++;
   });
-  const sevColors = ['#B9D896', '#FACD96', '#F0A03C', '#E15A5F', '#AF373C'];
+  const colors = SEVERITY_COLORS.map((c, i) => (picked == null || picked === i + 1 ? c : hexAlpha(c, 0.22)));
+  const tickSelected = (ctx) => picked != null && ctx.index === picked - 1;
 
   CHARTS.severity = new Chart(canvas.getContext('2d'), {
     type: 'bar',
+    plugins: [SELECTED_CAT_GLOW],
     data: {
       // same category names as the PDF report
       labels: [1, 2, 3, 4, 5].map(n => [`CAT ${n}`, SEVERITY_UI[n].name]),
       datasets: [{
-        label: 'Defects',
+        label: 'Findings',
         data: sevCounts,
-        backgroundColor: sevColors,
+        backgroundColor: colors,
         borderWidth: 0,
         borderRadius: 5,
         barPercentage: 0.65
@@ -5564,9 +5734,25 @@ function renderSeverityChart() {
     options: {
       responsive: true,
       maintainAspectRatio: false,
+      onHover: chartPointerHover,
+      onClick: (_e, els) => {
+        if (!els?.length) {
+          if (picked != null) afterChartEvent(() => clearAnalyticsFilter('cat'));
+          return;
+        }
+        const cat = els[0].index + 1;
+        afterChartEvent(() => setAnalyticsCatFilter(cat));
+      },
       plugins: {
         legend: { display: false },
-        tooltip: chartTooltipOpts(theme)
+        tooltip: {
+          ...chartTooltipOpts(theme),
+          callbacks: {
+            title: (items) => (items[0] ? analyticsCatLabel(items[0].dataIndex + 1) : ''),
+            label: (ctx) => ` ${Number(ctx.raw || 0).toLocaleString('en-US')} finding${ctx.raw === 1 ? '' : 's'}`,
+            afterLabel: (ctx) => (picked === ctx.dataIndex + 1 ? 'Click again to show all categories' : 'Click to filter by this category')
+          }
+        }
       },
       scales: {
         y: {
@@ -5582,8 +5768,8 @@ function renderSeverityChart() {
         x: {
           grid: { display: false },
           ticks: {
-            color: theme.tick,
-            font: { family: 'Outfit', size: theme.font.tick, weight: '600' },
+            color: (ctx) => (tickSelected(ctx) ? theme.legend : theme.tick),
+            font: (ctx) => ({ family: 'Outfit', size: theme.font.tick, weight: tickSelected(ctx) ? '800' : '600' }),
             maxRotation: window.innerWidth < 720 ? 35 : 0
           }
         }
