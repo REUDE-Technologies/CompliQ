@@ -873,34 +873,65 @@ function setupNav() {
 // ══════════════════════════════════════════════════
 // 4. FLEET METRICS
 // ══════════════════════════════════════════════════
+const ACTION_ICON = {
+  warn: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/></svg>',
+  ok: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>'
+};
+
+/**
+ * "Findings Needing Action" card: CAT 3-5 findings (repair or worse). The full count, most of it cosmetic or minor,
+ * goes on the small line so the headline reflects what actually needs work.
+ */
+function renderActionCard(findings) {
+  const fmt = n => Number(n).toLocaleString('en-US');
+  const total = findings.length;
+  const action = findings.filter(d => Number(d.severity) >= 3).length;
+  const serious = findings.filter(d => Number(d.severity) >= 4).length;
+  animateNumber('m-anomalies', String(action));
+  const sub = document.getElementById('m-anomalies-sub');
+  if (sub) {
+    sub.textContent = !total ? 'No findings recorded'
+      : `of ${fmt(total)} findings · ${fmt(total - action)} cosmetic or minor` + (serious ? ` · ${fmt(serious)} serious or critical` : '');
+  }
+  const icon = document.getElementById('m-anomalies')?.closest('.metric-card')?.querySelector('.metric-icon');
+  if (icon) {
+    const ok = action === 0;
+    icon.classList.toggle('teal', ok);
+    icon.classList.toggle('orange', !ok);
+    icon.innerHTML = ok ? ACTION_ICON.ok : ACTION_ICON.warn;
+  }
+}
+
 function renderMetrics() {
   const db = STATE.db;
-  const count = db.turbines.length;
+  // Analytics: a turbine picked on "Fleet Health by Turbine" narrows the cards to that turbine.
+  const picked = analyticsSelectedTurbine();
+  const turbines = picked ? [picked] : db.turbines;
+  const count = turbines.length;
   // Turbines with no published inspection yet have no health to report: leave them out of the average.
-  const rated = db.turbines.filter(t => !t.notInspected);
+  const rated = turbines.filter(t => !t.notInspected);
   const notInspected = count - rated.length;
   const avgHealth = rated.length ? rated.reduce((s,t) => s + t.health, 0) / rated.length : 0;
-  const totalAnomalies = db.turbines.reduce((s,t) => s + t.anomalies, 0);
-  const avgCoverage = count ? db.turbines.reduce((s,t) => s + t.inspCoverage, 0) / count : 0;
+  const avgCoverage = db.turbines.length ? db.turbines.reduce((s,t) => s + t.inspCoverage, 0) / db.turbines.length : 0;
 
-  animateNumber('m-health', avgHealth.toFixed(1) + '%');
+  if (picked && !rated.length) document.getElementById('m-health').textContent = '—';
+  else animateNumber('m-health', avgHealth.toFixed(1) + '%');
   document.getElementById('m-health-sub').textContent = `${rated.filter(t=>t.status==='normal').length} nominal, ${rated.filter(t=>t.status!=='normal').length} flagged`
     + (notInspected ? `, ${notInspected} not inspected` : '');
-  animateNumber('m-anomalies', totalAnomalies);
-  // REUDE demo: its defect register. Other orgs: every finding (inspection findings + hand-entered defects).
-  const severe = (isPlatformOrg() ? db.defects : getAnalyticsDefects()).filter(d => Number(d.severity) >= 4).length;
-  document.getElementById('m-anomalies-sub').textContent = `${severe} critical / high severity`;
+  // The same findings the charts count (each inspection finding once, rejected ones left out).
+  renderActionCard(picked ? getLinkedAnalyticsDefects() : getAnalyticsDefects());
   animateNumber('m-coverage', avgCoverage.toFixed(0) + '%');
   document.getElementById('m-cov-sub').textContent = `${db.turbines.length} assets monitored`;
-  const capacityMw = db.turbines.reduce((sum, turbine) => sum + (Number(turbine.power) || 0), 0);
+  const capacityMw = turbines.reduce((sum, turbine) => sum + (Number(turbine.power) || 0), 0);
   const confSub = document.getElementById('m-conf-sub');
+  const confText = picked ? picked.assetId : `${count} turbines`;
   if (capacityMw >= 1000) {
     animateNumber('m-conf', (capacityMw / 1000).toFixed(1).replace(/\.0$/, '') + ' GW');
-    if (confSub) confSub.textContent = `${db.turbines.length} turbines`;
+    if (confSub) confSub.textContent = confText;
   } else {
     const mwText = (Math.round(capacityMw * 10) / 10);
     animateNumber('m-conf', (mwText % 1 === 0 ? mwText.toFixed(0) : mwText.toFixed(1)) + ' MW');
-    if (confSub) confSub.textContent = `${db.turbines.length} turbines`;
+    if (confSub) confSub.textContent = confText;
   }
 }
 
@@ -5190,7 +5221,65 @@ function getLinkedAnalyticsDefects() {
 
 function healthBarColor(turbine, selectedId) {
   if (selectedId == null || Number(turbine.id) === Number(selectedId)) return '#0FA4AF';
-  return 'rgba(15, 164, 175, 0.22)';
+  return 'rgba(15, 164, 175, 0.15)';
+}
+
+/* ── selected turbine glow on "Fleet Health by Turbine" ── */
+const HEALTH_GLOW = { k: 1, raf: 0 };
+
+function analyticsSelectedIndex() {
+  const id = STATE.analyticsTurbineId;
+  if (id == null) return -1;
+  return (STATE.db?.turbines || []).findIndex(t => Number(t.id) === Number(id));
+}
+
+/** Chart.js plugin: redraws the selected turbine's bar with a teal glow and an outline. */
+const SELECTED_BAR_GLOW = {
+  id: 'selectedBarGlow',
+  afterDatasetsDraw(chart) {
+    const i = analyticsSelectedIndex();
+    const bar = i >= 0 ? chart.getDatasetMeta(0).data[i] : null;
+    if (!bar || chart.data.datasets[0].data[i] == null) return;
+    const { x, y, base, width } = bar.getProps(['x', 'y', 'base', 'width'], true);
+    const top = Math.min(y, base);
+    const h = Math.abs(base - y);
+    const left = x - width / 2;
+    const k = HEALTH_GLOW.k;
+    const ctx = chart.ctx;
+    ctx.save();
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(left, top, width, h, [5, 5, 0, 0]);
+    else ctx.rect(left, top, width, h);
+    ctx.shadowColor = `rgba(15, 164, 175, ${0.9 * k})`;
+    ctx.shadowBlur = 24 * k;
+    ctx.fillStyle = '#0FA4AF';
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = getChartTheme().light ? '#063235' : '#FFFFFF';
+    ctx.stroke();
+    ctx.restore();
+  }
+};
+
+/** Short "pop" of the glow when a turbine is picked (about 300 ms, once). */
+function popHealthGlow() {
+  cancelAnimationFrame(HEALTH_GLOW.raf);
+  if (!CHARTS.health || analyticsSelectedIndex() < 0) { HEALTH_GLOW.k = 1; return; }
+  const start = performance.now();
+  const step = (now) => {
+    const p = Math.min(1, (now - start) / 300);
+    HEALTH_GLOW.k = 1 - Math.pow(1 - p, 3);
+    CHARTS.health?.draw();
+    if (p < 1) HEALTH_GLOW.raf = requestAnimationFrame(step);
+  };
+  HEALTH_GLOW.k = 0;
+  HEALTH_GLOW.raf = requestAnimationFrame(step);
+}
+
+function syncHealthPanelLink() {
+  document.getElementById('chart-health')?.closest('.analytics-panel')
+    ?.classList.toggle('is-linked', analyticsSelectedTurbine() != null);
 }
 
 function syncAnalyticsFilterUi() {
@@ -5208,14 +5297,17 @@ function syncAnalyticsFilterUi() {
 
 function applyAnalyticsFilter() {
   syncAnalyticsFilterUi();
+  syncHealthPanelLink();
   if (CHARTS.health) {
     const turbines = STATE.db?.turbines || [];
     const sel = STATE.analyticsTurbineId;
     CHARTS.health.data.datasets[0].backgroundColor = turbines.map(t => healthBarColor(t, sel));
     CHARTS.health.update();
+    popHealthGlow();
   }
   renderDefectPieChart();
   renderSeverityChart();
+  renderMetrics();   // cards follow the selected turbine
 }
 
 function bindAnalyticsFilterBar() {
@@ -5252,6 +5344,7 @@ async function renderCharts() {
   renderHealthChart();
   renderDefectPieChart();
   renderSeverityChart();
+  renderMetrics();   // REUDE's demo annotations load above; the cards count the same findings as the charts
 }
 
 function renderAnalyticsSummary() {
@@ -5286,8 +5379,11 @@ function renderHealthChart() {
   const labels = turbines.map(t => (ORG_VIEW.all && t.orgName ? [t.assetId, t.orgName] : t.assetId));
   const data = turbines.map(t => (t.notInspected ? null : Number(t.health) || 0));
 
+  syncHealthPanelLink();
+  const tickSelected = (ctx) => ctx.index === analyticsSelectedIndex();
   CHARTS.health = new Chart(canvas.getContext('2d'), {
     type: 'bar',
+    plugins: [SELECTED_BAR_GLOW],
     data: {
       labels,
       datasets: [{
@@ -5336,8 +5432,9 @@ function renderHealthChart() {
         x: {
           grid: { display: false },
           ticks: {
-            color: theme.tick,
-            font: { family: 'Outfit', size: theme.font.tick, weight: '600' },
+            // the selected turbine's name is bold and teal
+            color: (ctx) => (tickSelected(ctx) ? '#0FA4AF' : theme.tick),
+            font: (ctx) => ({ family: 'Outfit', size: theme.font.tick, weight: tickSelected(ctx) ? '800' : '600' }),
             maxRotation: 0,
             autoSkip: true
           }
@@ -5453,7 +5550,8 @@ function renderSeverityChart() {
   CHARTS.severity = new Chart(canvas.getContext('2d'), {
     type: 'bar',
     data: {
-      labels: ['S1 Low', 'S2 Minor', 'S3 Moderate', 'S4 Major', 'S5 Critical'],
+      // same category names as the PDF report
+      labels: [1, 2, 3, 4, 5].map(n => [`CAT ${n}`, SEVERITY_UI[n].name]),
       datasets: [{
         label: 'Defects',
         data: sevCounts,
