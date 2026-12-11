@@ -342,8 +342,47 @@
     } catch (e) { toast(`Not saved: ${e.message}`, 'error'); }
   }
 
+  // ---------------------------------------------------------------- health index
+  /*
+   * Turbine health, 0-100 (docs/analytics.md, section 3). A hybrid health index (CIGRE TB 761):
+   *   1. Condition group = worst CAT on the turbine (a blade is rated by its worst damage; the turbine by its
+   *      worst blade). It picks a band; bands follow the repair window of each category and never overlap.
+   *   2. Damage load L = sum of weight x count, weights growing x5 per CAT (exponential category scoring); a
+   *      worsening finding counts one CAT higher (growth moves a finding up a category).
+   *   3. health = top - width x L / (L + K), K = 20 x weight of the worst CAT: 20 findings at the worst category
+   *      take the turbine halfway down its band.
+   */
+  const HEALTH_BANDS = { 1: [99, 90], 2: [89, 80], 3: [79, 65], 4: [64, 40], 5: [39, 0] };   // [top, bottom]
+  const CAT_WEIGHT = [0, 1, 5, 25, 125, 625];                                             // index = CAT
+  const HEALTH_HALF = 20;
+
+  function turbineHealth(t) {
+    const worst = Number(t.worst_cat) || 0;
+    if (!worst) return 100;
+    const counts = Array.isArray(t.cat_counts) ? t.cat_counts.map(Number) : null;
+    if (!counts || counts.length !== 5) return 100 - 10 * worst;     // Worker without the counts: the old rule
+    const worse = Array.isArray(t.worsening_counts) ? t.worsening_counts.map(Number) : [0, 0, 0, 0, 0];
+    let load = 0;
+    for (let cat = 1; cat <= 5; cat++) {
+      const n = counts[cat - 1] || 0;
+      const up = Math.min(worse[cat - 1] || 0, n);
+      load += (n - up) * CAT_WEIGHT[cat] + up * CAT_WEIGHT[Math.min(5, cat + 1)];
+    }
+    const [top, bottom] = HEALTH_BANDS[Math.min(5, worst)];
+    const k = HEALTH_HALF * CAT_WEIGHT[Math.min(5, worst)];
+    return Math.round(top - (top - bottom) * (load / (load + k)));
+  }
+
+  /** What the health number is made of, for tooltips and cards. */
+  function healthBasis(t) {
+    const worst = Number(t.worst_cat) || 0;
+    const counts = Array.isArray(t.cat_counts) ? t.cat_counts.map(Number) : [];
+    const blades = Array.isArray(t.blade_worst) ? t.blade_worst : [];
+    return { worst, counts, bladeWorst: blades.map((v) => (v == null ? null : Number(v))) };
+  }
+
   // ---------------------------------------------------------------- fleet merge
-  // The turbine's client and whether it has a report cover photo (set on the dashboard's Clients page).
+  // The turbine's client and whether it has a report cover photo (set by REUDE in the admin console, Fleet tab).
   const clientFields = (t) => ({ clientId: t.client_id || null, clientName: t.client_name || '', hasCover: !!t.has_cover });
 
   /**
@@ -377,7 +416,7 @@
           bladeLength: Number(t.blade_length_m) || null, hubHeight: Number(t.hub_height_m) || 0,
           power: Number(t.rated_power_mw) || 0, commYear: t.commissioned_year || '',
           blades: t.blade_serials || [], lastInspection: latest || '—', anomalies: t.defects || 0,
-          status, health: t.worst_cat ? 100 - 10 * t.worst_cat : 100,
+          status, health: turbineHealth(t), healthBasis: healthBasis(t),
           inspCoverage: t.latest_image_count ? Math.round(100 * Math.min(t.latest_image_count, 240) / 240) : 0,
           campaign: '—', source: 'inspection-studio', ...clientFields(t),
           // no published inspection yet: health is unknown (left out of the Fleet Health Index)
@@ -390,8 +429,8 @@
         id, assetId: t.code, name: t.name || t.code, site: t.site || '—', state: t.state || '',
         gps: { lat: Number(t.latitude) || 0, lng: Number(t.longitude) || 0 },
         location: [t.site, t.state].filter(Boolean).join(', ') || '—', status,
-        // health for turbines from the inspection tool: 100 when clean, 10 points less per CAT of the worst finding
-        health: t.worst_cat ? 100 - 10 * t.worst_cat : 100,
+        // health index from the latest published inspection (turbineHealth above)
+        health: turbineHealth(t), healthBasis: healthBasis(t),
         rotorDia: Number(t.rotor_diameter_m) || (t.blade_length_m ? Math.round(2 * t.blade_length_m) : 0),
         bladeLength: Number(t.blade_length_m) || null, hubHeight: Number(t.hub_height_m) || 0, power: Number(t.rated_power_mw) || 0,
         manufacturer: t.manufacturer || '', model: t.model || '', commYear: t.commissioned_year || '', windSpeed: 0, rpm: 0,
@@ -406,5 +445,5 @@
     return added;
   }
 
-  window.CompliQInspections = { open, mergeIntoFleet };
+  window.CompliQInspections = { open, mergeIntoFleet, turbineHealth };
 })();

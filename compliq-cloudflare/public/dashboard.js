@@ -682,27 +682,28 @@ function canSeeInspectionsTab() {
   return user?.globalAdmin === true && !!window.CompliQApi?.hasSession();
 }
 
-/** Clients tab: one organization other than REUDE, read from the API (not "All organizations"). */
-function canSeeClientsTab() {
-  return !isPlatformOrg() && !ORG_VIEW.all && !!window.CompliQApi?.hasSession();
-}
-
-function openClientsTab() {
-  const turbines = STATE.db?.turbines || [];
-  window.CompliQClients?.open({
-    orgQuery: orgViewQuery(),
-    fleetOnly: turbines.filter(t => !t.dbId).map(t => t.assetId || t.name),
-    // Keep the fleet list (which the report reads) in step with changes made on the Clients tab.
-    onTurbine: (dbId, fields) => {
-      const t = turbines.find(x => String(x.dbId || '') === String(dbId));
-      if (t) Object.assign(t, fields);
-    }
-  });
-}
 
 /** "70% Health", or "Not inspected" for an Inspection Studio turbine with no published inspection yet. */
 function healthText(t) {
   return t?.notInspected ? 'Not inspected' : `${t?.health}% Health`;
+}
+
+/**
+ * What a turbine's health index is made of (inspections-view.js turbineHealth; docs/analytics.md, section 3):
+ * the worst CAT and its action, each blade's worst CAT, and the findings per CAT. [] when there is nothing to show.
+ */
+function healthBasisLines(t) {
+  const b = t?.healthBasis;
+  if (!b || t.notInspected) return [];
+  if (!b.worst) return ['No findings in the latest inspection'];
+  const fmt = n => Number(n).toLocaleString('en-US');
+  const lines = [`Worst finding CAT ${b.worst} ${SEVERITY_UI[b.worst]?.name || ''}: ${SEVERITY_UI[b.worst]?.action || ''}`.trim()];
+  if (b.bladeWorst?.some(v => v != null)) {
+    lines.push('Blades: ' + b.bladeWorst.map((v, i) => `${'ABC'[i]} ${v == null ? 'clean' : 'CAT ' + v}`).join(' · '));
+  }
+  const counts = (b.counts || []).map((n, i) => (n ? `${fmt(n)} CAT ${i + 1}` : '')).filter(Boolean).reverse();
+  if (counts.length) lines.push('Findings: ' + counts.join(' · '));
+  return lines;
 }
 
 function turbineLabel(t) {
@@ -818,8 +819,7 @@ const PAGE_TITLES = {
   ingest: ['Ingest Data', 'Upload drone imagery, thermal scans & telemetry'],
   manual: ['Manual Entry', 'Record turbine data, defects & inspection events'],
   analytics: ['Analytics', 'Fleet performance trends & defect analysis charts'],
-  inspections: ['Inspections', 'Drone inspections published from CompliQ Inspection Studio: blade map, photos and findings'],
-  clients: ['Clients', 'Your clients, and the client and report cover photo of each turbine']
+  inspections: ['Inspections', 'Drone inspections published from CompliQ Inspection Studio: blade map, photos and findings']
 };
 
 function activateTab(tab) {
@@ -827,7 +827,8 @@ function activateTab(tab) {
   const blocked = document.querySelector(`.nav-item[data-tab="${next}"]`);
   if (blocked && blocked.classList.contains('is-unavailable')) return;
   if (next === 'inspections' && !canSeeInspectionsTab()) return;
-  if (next === 'clients' && !canSeeClientsTab()) return;
+  // Clients moved to the admin console (Fleet tab); an old saved "clients" tab opens Analytics.
+  if (!PAGE_TITLES[next] && next !== 'admin') { activateTab('analytics'); return; }
   if (!STATE.db?.turbines?.length && (next === 'asset' || next === 'report')) {
     showToast('This organization has no turbines yet. Published inspections appear under Inspections.', 'error');
     return;
@@ -856,7 +857,6 @@ function activateTab(tab) {
     if (next === 'manual') populateManualSelects();
     if (next === 'ingest') populateIngestSelects();
     if (next === 'inspections') window.CompliQInspections?.open();
-    if (next === 'clients') openClientsTab();
   });
 }
 
@@ -1178,9 +1178,12 @@ function selectFleetTurbine(t, { openAsset = false } = {}) {
     navigateTo('asset');
     return;
   }
-  if (fleetLeafletMap && t.gps && Number.isFinite(t.gps.lat) && Number.isFinite(t.gps.lng)) {
-    const zoom = Math.max(fleetLeafletMap.getZoom(), 6.5);
-    fleetLeafletMap.flyTo([t.gps.lat, t.gps.lng], zoom, { duration: 0.55 });
+  // Fly close to the turbine (street / farm level). 0,0 means no location was entered: stay where the map is.
+  const lat = Number(t.gps?.lat);
+  const lng = Number(t.gps?.lng);
+  if (fleetLeafletMap && Number.isFinite(lat) && Number.isFinite(lng) && !(lat === 0 && lng === 0)) {
+    const zoom = Math.max(fleetLeafletMap.getZoom(), FLEET_FOCUS_ZOOM);
+    fleetLeafletMap.flyTo([lat, lng], zoom, { duration: 0.8 });
   }
   showFleetTurbinePop(null, t);
 }
@@ -1216,7 +1219,7 @@ function renderFleetGrid() {
         </div>
       </div>
       <div class="t-name">${t.assetId}</div>
-      <div class="t-health">${healthText(t)}</div>
+      <div class="t-health" title="${escHtml(healthBasisLines(t).join('\n'))}">${healthText(t)}</div>
       <div class="t-loc">${t.site}</div>
       ${canOpen ? '<button type="button" class="fleet-open-asset">Open asset</button>' : ''}
     `;
@@ -1234,6 +1237,7 @@ function renderFleetGrid() {
 }
 
 const INDIA_BOUNDS = [[6.5, 68.0], [37.1, 97.4]];
+const FLEET_FOCUS_ZOOM = 14;   // clicking a turbine flies to about wind-farm level (map maxZoom is 16)
 const OSM_TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
 const ESRI_SAT_URL = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
 
@@ -1398,6 +1402,7 @@ function showFleetTurbinePop(card, t) {
       <span>${healthText(t)}</span>
       <div class="hbar-bg"><div class="hbar-fill ${cls}" style="width:${t.notInspected ? 0 : Number(t.health) || 0}%"></div></div>
     </div>
+    ${healthBasisLines(t).map(line => `<p class="fleet-pop-basis">${escHtml(line)}</p>`).join('')}
     <p>${t.anomalies} anomalies</p>
     <p>${escHtml(t.location || t.site || '')}</p>
     <p>${escHtml(gps)}</p>
@@ -5509,7 +5514,8 @@ function renderHealthChart() {
               const t = turbines[ctx.dataIndex];
               if (!t) return '';
               const selectedId = STATE.analyticsTurbineId;
-              const lines = [t.notInspected ? 'Not inspected yet (no published inspection)' : `${t.site || ''} · ${t.status || ''}`.trim()];
+              const lines = [t.notInspected ? 'Not inspected yet (no published inspection)' : `${t.site || ''} · ${t.status || ''}`.trim(),
+                ...healthBasisLines(t)];
               if (analyticsFindingFilterOn()) {
                 const n = getLinkedAnalyticsDefects('turbine').filter(d => Number(d.assetId) === Number(t.id)).length;
                 const what = [STATE.analyticsType, STATE.analyticsCat != null ? `CAT ${STATE.analyticsCat}` : null].filter(Boolean).join(' · ');
@@ -7989,8 +7995,6 @@ async function initApp() {
   // Inspections (all orgs' published inspections, review controls) is for the REUDE platform admin only.
   const inspectionsNav = document.querySelector('.nav-item[data-tab="inspections"]');
   if (inspectionsNav && canSeeInspectionsTab()) inspectionsNav.style.display = '';
-  const clientsNav = document.querySelector('.nav-item[data-tab="clients"]');
-  if (clientsNav && canSeeClientsTab()) clientsNav.style.display = '';
   initFleetToolbar();
   initBgCanvas();
   setupNav();

@@ -37,6 +37,10 @@ const visible = (u: User, i: InspectionRow | null) =>
 const orgScope = (c: C, u: User) => (isGlobalAdmin(u) ? c.req.query("org_id") ?? null : u.org_id);
 const LATEST = `(SELECT id FROM inspections WHERE turbine_id = t.id AND status = 'published'
                   ORDER BY inspection_date DESC LIMIT 1)`;
+/** Non-rejected findings of the turbine's latest published inspection (`li`), with their CAT, trend and blade. */
+const LIVE_FINDINGS = `(SELECT COALESCE(d.severity, d.severity_suggested, 1) AS cat, d.trend, p.blade
+                          FROM detections d JOIN inspection_points p ON p.id = d.point_id
+                         WHERE d.inspection_id = li.id AND d.review_status != 'rejected')`;
 
 inspections.get("/turbines", async (c) => {
   const org = orgScope(c, c.get("user"));
@@ -53,11 +57,29 @@ inspections.get("/turbines", async (c) => {
             li.image_count AS latest_image_count, li.package_status AS latest_package_status,
             (SELECT MAX(COALESCE(d.severity, d.severity_suggested)) FROM detections d
               WHERE d.inspection_id = li.id AND d.review_status != 'rejected') AS worst_cat,
-            (SELECT COUNT(*) FROM detections d WHERE d.inspection_id = li.id AND d.review_status != 'rejected') AS defects
+            (SELECT COUNT(*) FROM detections d WHERE d.inspection_id = li.id AND d.review_status != 'rejected') AS defects,
+            -- For the dashboard's health index (docs/analytics.md, section 3): findings per CAT 1-5, how many of
+            -- them are worsening, and each blade's worst CAT (A, B, C). CAT = reviewer's, else the model's, else 1.
+            (SELECT json_array(COALESCE(SUM(f.cat = 1), 0), COALESCE(SUM(f.cat = 2), 0), COALESCE(SUM(f.cat = 3), 0),
+                               COALESCE(SUM(f.cat = 4), 0), COALESCE(SUM(f.cat = 5), 0))
+               FROM ${LIVE_FINDINGS} f) AS cat_counts,
+            (SELECT json_array(COALESCE(SUM(f.cat = 1), 0), COALESCE(SUM(f.cat = 2), 0), COALESCE(SUM(f.cat = 3), 0),
+                               COALESCE(SUM(f.cat = 4), 0), COALESCE(SUM(f.cat = 5), 0))
+               FROM ${LIVE_FINDINGS} f WHERE f.trend = 'worsening') AS worsening_counts,
+            (SELECT json_array(MAX(CASE WHEN f.blade = 1 THEN f.cat END), MAX(CASE WHEN f.blade = 2 THEN f.cat END),
+                               MAX(CASE WHEN f.blade = 3 THEN f.cat END))
+               FROM ${LIVE_FINDINGS} f) AS blade_worst
        FROM turbines t JOIN organizations o ON o.id = t.org_id LEFT JOIN clients cl ON cl.id = t.client_id
                         LEFT JOIN inspections li ON li.id = ${LATEST}
       WHERE (? IS NULL OR t.org_id = ?) ORDER BY o.name, t.code`).bind(org, org).all();
-  return c.json({ turbines: results.map((t) => ({ ...t, blade_serials: JSON.parse(String(t.blade_serials ?? "[]")) })) });
+  const json = (v: unknown, empty: unknown[]) => { try { return v == null ? empty : JSON.parse(String(v)); } catch { return empty; } };
+  return c.json({ turbines: results.map((t) => ({
+    ...t,
+    blade_serials: json(t.blade_serials, []),
+    cat_counts: json(t.cat_counts, [0, 0, 0, 0, 0]),
+    worsening_counts: json(t.worsening_counts, [0, 0, 0, 0, 0]),
+    blade_worst: json(t.blade_worst, [null, null, null]),
+  })) });
 });
 
 // Analytics uses the most recent published inspection per turbine so old inspections don't inflate active counts.
