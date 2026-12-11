@@ -355,3 +355,33 @@ admin.patch("/turbines/:id", requireGlobalAdmin, async (c) => {
        FROM turbines t WHERE t.id = ?`).bind(turbine!.id).first<Record<string, unknown>>();
   return c.json({ turbine: { ...row, blade_serials: JSON.parse(String(row!.blade_serials ?? "[]")) } });
 });
+
+// ---------- inspection date (admin console, Fleet tab) ----------
+// Fixes the date of an inspection of another organization. The latest published date is the "last inspection" on the
+// dashboard and the report, so a change can make a different inspection the latest. Trend labels (new / stable /
+// worsening) were worked out when the inspection was published and are not recalculated.
+admin.patch("/inspections/:id", requireGlobalAdmin, async (c) => {
+  const db = c.env.DB;
+  const insp = await db.prepare(
+    `SELECT i.id, i.org_id, i.inspection_date, t.code, o.name AS org_name, o.is_platform
+       FROM inspections i JOIN turbines t ON t.id = i.turbine_id JOIN organizations o ON o.id = i.org_id
+      WHERE i.id = ?`).bind(c.req.param("id"))
+    .first<{ id: string; org_id: string; inspection_date: string; code: string; org_name: string; is_platform: number }>();
+  if (!insp) fail(404, "Inspection not found.");
+  if (insp!.is_platform) fail(403, `Inspections of ${insp!.org_name} are not edited here.`);
+  const date = str((await readJson(c)).inspection_date, 11);
+  const parsed = /^\d{4}-\d{2}-\d{2}$/.test(date) ? new Date(`${date}T00:00:00Z`) : null;
+  if (!parsed || Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date)
+    fail(400, "Enter the inspection date as a real date, e.g. 2026-11-17.");
+  const today = new Date().toISOString().slice(0, 10);
+  if (date > today) fail(400, "The inspection date cannot be in the future.");
+  if (date < "2000-01-01") fail(400, "The inspection date must be in 2000 or later.");
+  const before = String(insp!.inspection_date).slice(0, 10);
+  if (date === before) return c.json({ inspection: { id: insp!.id, inspection_date: insp!.inspection_date } });
+  await db.batch([
+    db.prepare("UPDATE inspections SET inspection_date = ? WHERE id = ?").bind(date, insp!.id),
+    db.prepare("INSERT INTO activity_events (org_id, user_id, type, detail_json) VALUES (?, ?, 'inspection_edited', ?)")
+      .bind(insp!.org_id, c.get("user").id, JSON.stringify({ inspection_id: insp!.id, turbine: insp!.code, from: before, to: date })),
+  ]);
+  return c.json({ inspection: { id: insp!.id, inspection_date: date } });
+});

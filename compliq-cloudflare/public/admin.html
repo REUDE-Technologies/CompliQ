@@ -207,6 +207,28 @@
     .fleet-edit-grid input:focus { outline: none; border-color: var(--teal); }
     .fleet-edit-actions { display: flex; gap: 10px; align-items: center; }
     .fleet-edit-error { color: #dc2626; font-size: 0.8rem; font-weight: 600; }
+    .fleet-edit-grid select { padding: 8px 10px; border: 1.5px solid var(--border); border-radius: 7px; font-family: 'Outfit', sans-serif; font-size: 0.86rem; color: var(--text); background: #fff; }
+    .fleet-sub { margin: 4px 0 12px; padding: 10px 12px; border: 1.5px solid var(--border); border-radius: 10px; background: #fff; }
+    .fleet-sub h4 { margin: 0 0 8px; font-size: 0.82rem; color: var(--text); }
+    .fleet-sub .hint { font-weight: 500; color: #5a8a8f; font-size: 0.76rem; }
+    .fleet-cover { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .fleet-cover-thumb { width: 160px; height: 90px; border-radius: 8px; border: 1.5px dashed var(--border); display: flex; align-items: center; justify-content: center; overflow: hidden; font-size: 0.76rem; color: #5a8a8f; background: var(--bg); }
+    .fleet-cover-thumb img { width: 100%; height: 100%; object-fit: cover; }
+    .fleet-upload { position: relative; overflow: hidden; }
+    .fleet-insp-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 6px 0; border-top: 1px solid var(--border); font-size: 0.82rem; }
+    .fleet-insp-row:first-of-type { border-top: 0; }
+    .fleet-insp-row input[type="date"] { padding: 6px 8px; border: 1.5px solid var(--border); border-radius: 7px; font-family: 'Outfit', sans-serif; }
+    .fleet-insp-status { font-size: 0.72rem; font-weight: 700; padding: 2px 8px; border-radius: 999px; background: #e6f6f7; color: #0b6e75; }
+    .fleet-insp-status.draft { background: #f3f4f6; color: #6b7280; }
+    .fleet-clients-card { margin-bottom: 16px; }
+    .fleet-clients-card .fleet-client-row { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-top: 1px solid var(--border); font-size: 0.86rem; }
+    .fleet-clients-card .fleet-client-row:first-child { border-top: 0; }
+    .fleet-client-row .name { font-weight: 700; color: var(--text); }
+    .fleet-client-row .meta { color: #5a8a8f; font-size: 0.78rem; }
+    .fleet-client-row .actions { margin-left: auto; display: flex; gap: 8px; }
+    .fleet-client-add { display: flex; gap: 10px; margin-bottom: 8px; }
+    .fleet-client-add input, .fleet-client-row input { padding: 8px 10px; border: 1.5px solid var(--border); border-radius: 7px; font-family: 'Outfit', sans-serif; font-size: 0.86rem; min-width: 240px; }
+    .btn-quiet { background: var(--bg); border: 1.5px solid var(--border); }
     .create-org-form input {
       width: 100%; padding: 10px 14px; border: 1.5px solid var(--border);
       border-radius: 8px; font-family: 'Outfit',sans-serif; font-size: 0.88rem;
@@ -700,12 +722,13 @@
   ───────────────────────────── -->
   <section class="tab-panel" id="tab-fleet">
     <div class="section-heading">🌬️ Fleet details</div>
-    <div class="info-banner">Fix each turbine's location, megawatts and other details for an organization. REUDE Technologies is not listed: its fleet stays as it is. Changes show on the organization's dashboard the next time it loads.</div>
+    <div class="info-banner">Fix each turbine's location, megawatts and other details, its client, its report cover photo and its inspection dates for an organization. Clients and cover photos are managed only here. REUDE Technologies is not listed: its fleet stays as it is. Changes show on the organization's dashboard and reports the next time they load.</div>
     <div class="fleet-toolbar">
       <label for="fleet-org-select" style="font-size:0.84rem;font-weight:700;color:var(--text);">Organization</label>
       <select id="fleet-org-select" onchange="loadFleetTurbines(this.value)"></select>
       <span id="fleet-status" style="font-size:0.8rem;color:#5a8a8f;"></span>
     </div>
+    <div id="fleet-clients"></div>
     <div id="fleet-list"></div>
   </section>
 
@@ -1395,7 +1418,25 @@ function renderOrgs() {
    FLEET TAB: turbine details of other organizations (PATCH /api/admin/turbines/:id).
    REUDE Technologies (the built-in organization) is never listed, and the server refuses its turbines too.
 ══════════════════════════════════════════════════ */
-const ADMIN_FLEET = { orgId: '', turbines: [], editing: null };
+const ADMIN_FLEET = { orgId: '', turbines: [], editing: null, clients: [], clientEditing: null, inspections: [], covers: new Map(), busy: false };
+const COVER_MAX_BYTES = 5_000_000;
+const fleetDay = v => String(v || '').slice(0, 10);
+const fleetQuery = () => `?org_id=${encodeURIComponent(ADMIN_FLEET.orgId)}`;
+
+/** Requests that are not JSON (cover photo upload and download): same headers as CompliQApi.request. */
+function fleetRawFetch(route, options = {}) {
+  const token = sessionStorage.getItem(CompliQApi.tokenKey);
+  const headers = { ...(options.headers || {}), 'X-Requested-With': 'compliq', ...(token ? { Authorization: `Bearer ${token}` } : {}) };
+  return fetch(`${String(window.COMPLIQ_API_BASE_URL || '').replace(/\/$/, '')}/api${route}`, { ...options, headers, credentials: 'same-origin' });
+}
+
+/** Runs one change at a time; shows its error in the status line. */
+async function fleetGuarded(job) {
+  if (ADMIN_FLEET.busy) return;
+  ADMIN_FLEET.busy = true;
+  const status = document.getElementById('fleet-status');
+  try { await job(); } catch (e) { status.textContent = e.message || 'That did not work. Please try again.'; } finally { ADMIN_FLEET.busy = false; }
+}
 const FLEET_FIELDS = [
   { key: 'name', label: 'Turbine name', type: 'text' },
   { key: 'site', label: 'Site', type: 'text' },
@@ -1439,16 +1480,124 @@ async function loadFleetTurbines(orgId) {
   ADMIN_FLEET.editing = null;
   const status = document.getElementById('fleet-status');
   status.textContent = 'Loading…';
+  ADMIN_FLEET.clientEditing = null;
   try {
-    const list = (await CompliQApi.request(`/turbines?org_id=${encodeURIComponent(orgId)}`)).turbines || [];
+    const q = `?org_id=${encodeURIComponent(orgId)}`;
+    const [t, cl] = await Promise.all([CompliQApi.request(`/turbines${q}`), CompliQApi.request(`/clients${q}`)]);
     if (ADMIN_FLEET.orgId !== orgId) return;            // another organization was chosen meanwhile
-    ADMIN_FLEET.turbines = list.filter(t => String(t.org_id) === String(orgId));
+    ADMIN_FLEET.turbines = (t.turbines || []).filter(x => String(x.org_id) === String(orgId));
+    ADMIN_FLEET.clients = cl.clients || [];
     status.textContent = '';
   } catch (error) {
     ADMIN_FLEET.turbines = [];
+    ADMIN_FLEET.clients = [];
     status.textContent = `Could not load turbines: ${error.message}`;
   }
+  renderFleetClients();
   renderFleetList();
+}
+
+/* ── Clients of the selected organization (shown on its turbines' reports) ── */
+function renderFleetClients() {
+  const box = document.getElementById('fleet-clients');
+  const list = ADMIN_FLEET.clients;
+  const rows = list.map(c => {
+    const n = Number(c.turbines) || 0;
+    const id = adminEsc(c.id);
+    if (ADMIN_FLEET.clientEditing === c.id) {
+      return `<div class="fleet-client-row"><input id="fleet-client-rename" maxlength="120" value="${adminEsc(c.name)}" aria-label="Client name">
+        <span class="actions"><button class="btn btn-teal" onclick="saveFleetClient('${id}')">Save</button>
+        <button class="btn btn-quiet" onclick="editFleetClient(null)">Cancel</button></span></div>`;
+    }
+    return `<div class="fleet-client-row"><span class="name">${adminEsc(c.name)}</span><span class="meta">${n} turbine${n === 1 ? '' : 's'}</span>
+      <span class="actions"><button class="btn btn-quiet" onclick="editFleetClient('${id}')">Rename</button>
+      <button class="btn btn-danger" onclick="deleteFleetClient('${id}')">Delete</button></span></div>`;
+  }).join('');
+  box.innerHTML = `<div class="fleet-sub fleet-clients-card">
+    <h4>Clients <span class="hint">· the companies this organization inspects turbines for. A turbine's client is shown on the cover and details page of its report.</span></h4>
+    <form class="fleet-client-add" onsubmit="event.preventDefault();addFleetClient()">
+      <input id="fleet-client-new" maxlength="120" placeholder="Client name, e.g. ABT" aria-label="New client name" autocomplete="off">
+      <button class="btn btn-teal" type="submit">Add client</button>
+    </form>
+    ${rows || '<div class="meta" style="font-size:0.8rem;color:#5a8a8f;">No clients yet.</div>'}
+  </div>`;
+  const rename = document.getElementById('fleet-client-rename');
+  if (rename) {
+    rename.focus();
+    rename.select();
+    rename.addEventListener('keydown', e => {
+      if (e.key === 'Enter') saveFleetClient(ADMIN_FLEET.clientEditing);
+      if (e.key === 'Escape') editFleetClient(null);
+    });
+  }
+}
+
+async function reloadFleetClients() {
+  ADMIN_FLEET.clients = (await CompliQApi.request(`/clients${fleetQuery()}`)).clients || [];
+  renderFleetClients();
+}
+
+/** Client name of every turbine after a client is renamed or deleted (keeps the table and edit row in step). */
+function syncFleetClientNames() {
+  ADMIN_FLEET.turbines.forEach(t => {
+    const c = ADMIN_FLEET.clients.find(x => x.id === t.client_id);
+    if (!c) { t.client_id = null; t.client_name = null; } else t.client_name = c.name;
+  });
+  ADMIN_FLEET.turbines.forEach(t => {
+    const cell = document.querySelector(`[data-client-cell="${CSS.escape(t.id)}"]`);
+    if (cell) cell.innerHTML = fleetCell(t.client_name);
+  });
+  const select = document.querySelector('#fleet-edit-form select[data-client]');
+  const t = ADMIN_FLEET.turbines.find(x => x.id === ADMIN_FLEET.editing);
+  if (select && t) select.outerHTML = fleetClientSelect(t.client_id);
+}
+
+function addFleetClient() {
+  const input = document.getElementById('fleet-client-new');
+  const name = input.value.trim();
+  if (!name) { input.focus(); return; }
+  fleetGuarded(async () => {
+    await CompliQApi.request(`/clients${fleetQuery()}`, { method: 'POST', body: JSON.stringify({ name }) });
+    await reloadFleetClients();
+    syncFleetClientNames();
+    document.getElementById('fleet-status').textContent = `Added client ${name}.`;
+  });
+}
+
+function editFleetClient(id) {
+  ADMIN_FLEET.clientEditing = id;
+  renderFleetClients();
+}
+
+function saveFleetClient(id) {
+  const c = ADMIN_FLEET.clients.find(x => x.id === id);
+  const name = document.getElementById('fleet-client-rename')?.value.trim() || '';
+  if (!c || !name || name === c.name) { editFleetClient(null); return; }
+  fleetGuarded(async () => {
+    await CompliQApi.request(`/clients/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ name }) });
+    ADMIN_FLEET.clientEditing = null;
+    await reloadFleetClients();
+    syncFleetClientNames();
+    document.getElementById('fleet-status').textContent = `Renamed to ${name}.`;
+  });
+}
+
+function deleteFleetClient(id) {
+  const c = ADMIN_FLEET.clients.find(x => x.id === id);
+  if (!c) return;
+  const n = Number(c.turbines) || 0;
+  if (!confirm(`Delete the client ${c.name}?${n ? ` Its ${n} turbine${n === 1 ? '' : 's'} will have no client.` : ''}`)) return;
+  fleetGuarded(async () => {
+    await CompliQApi.request(`/clients/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await reloadFleetClients();
+    syncFleetClientNames();
+    document.getElementById('fleet-status').textContent = `Deleted client ${c.name}.`;
+  });
+}
+
+function fleetClientSelect(selected) {
+  return `<select data-client aria-label="Client">${['<option value="">No client</option>']
+    .concat(ADMIN_FLEET.clients.map(c => `<option value="${adminEsc(c.id)}"${c.id === selected ? ' selected' : ''}>${adminEsc(c.name)}</option>`)).join('')}</select>`;
 }
 
 function fleetCell(v, suffix = '') {
@@ -1462,11 +1611,12 @@ function renderFleetList() {
     box.innerHTML = '<div class="empty-state"><div class="emoji">🌬️</div>This organization has no turbines yet. Turbines are added in Inspection Studio.</div>';
     return;
   }
-  const head = '<tr><th>Turbine</th><th>Site</th><th>State</th><th>Latitude</th><th>Longitude</th><th>MW</th><th>Rotor (m)</th><th>Hub (m)</th><th>Blade (m)</th><th>Make / model</th><th>Year</th><th>Blade serials</th><th></th></tr>';
+  const head = '<tr><th>Turbine</th><th>Client</th><th>Site</th><th>State</th><th>Latitude</th><th>Longitude</th><th>MW</th><th>Rotor (m)</th><th>Hub (m)</th><th>Blade (m)</th><th>Make / model</th><th>Year</th><th>Blade serials</th><th>Last inspection</th><th></th></tr>';
   const rows = list.map(t => {
     const id = adminEsc(t.id);
     const row = `<tr>
       <td><strong>${adminEsc(t.code)}</strong>${t.name && t.name !== t.code ? `<br><span style="font-size:0.76rem;color:#5a8a8f;">${adminEsc(t.name)}</span>` : ''}</td>
+      <td data-client-cell="${id}">${fleetCell(t.client_name)}</td>
       <td>${fleetCell(t.site)}</td><td>${fleetCell(t.state)}</td>
       <td class="num">${fleetCell(t.latitude)}</td><td class="num">${fleetCell(t.longitude)}</td>
       <td class="num">${fleetCell(t.rated_power_mw)}</td><td class="num">${fleetCell(t.rotor_diameter_m)}</td>
@@ -1474,28 +1624,148 @@ function renderFleetList() {
       <td>${fleetCell([t.manufacturer, t.model].filter(Boolean).join(' '))}</td>
       <td class="num">${fleetCell(t.commissioned_year)}</td>
       <td>${fleetCell((t.blade_serials || []).join(', '))}</td>
+      <td class="num" data-last-cell="${id}">${fleetCell(fleetDay(t.latest_inspection_date))}</td>
       <td><button class="btn btn-teal" onclick="editFleetTurbine('${id}')" ${ADMIN_FLEET.editing ? 'disabled' : ''}>Edit</button></td>
     </tr>`;
     if (ADMIN_FLEET.editing !== t.id) return row;
     const serials = t.blade_serials || [];
     const inputs = FLEET_FIELDS.map(f => `<label>${adminEsc(f.label)}<input data-field="${f.key}" type="${f.type}" ${f.step ? `step="${f.step}"` : ''} value="${adminEsc(t[f.key] ?? '')}" maxlength="120"></label>`).join('')
-      + ['A', 'B', 'C'].map((b, i) => `<label>Blade ${b} serial<input data-serial="${i}" type="text" value="${adminEsc(serials[i] ?? '')}" maxlength="60"></label>`).join('');
-    return row + `<tr class="fleet-edit-row"><td colspan="13">
+      + ['A', 'B', 'C'].map((b, i) => `<label>Blade ${b} serial<input data-serial="${i}" type="text" value="${adminEsc(serials[i] ?? '')}" maxlength="60"></label>`).join('')
+      + `<label>Client${fleetClientSelect(t.client_id)}</label>`;
+    return row + `<tr class="fleet-edit-row"><td colspan="15">
       <div style="font-size:0.84rem;font-weight:700;color:var(--text);margin-top:4px;">Edit ${adminEsc(t.code)} <span style="font-weight:500;color:#5a8a8f;">(the turbine code itself cannot change: inspection uploads use it)</span></div>
       <div class="fleet-edit-grid" id="fleet-edit-form">${inputs}</div>
       <div class="fleet-edit-actions">
         <button class="btn btn-teal" id="fleet-save-btn" onclick="saveFleetTurbine('${id}')">Save</button>
         <button class="btn" style="background:var(--bg);border:1.5px solid var(--border);" onclick="cancelFleetEdit()">Cancel</button>
         <span class="fleet-edit-error" id="fleet-edit-error"></span>
-      </div></td></tr>`;
+      </div>
+      <div class="fleet-sub" style="margin-top:12px;"><h4>Report cover photo <span class="hint">· JPEG or PNG, up to 5 MB; a wide 16:9 drone shot looks best. Saved as soon as you choose it.</span></h4>
+        <div class="fleet-cover" id="fleet-cover-box"></div></div>
+      <div class="fleet-sub"><h4>Inspections <span class="hint">· the latest <strong>published</strong> date is the "last inspection" on the dashboard and the report, so changing a date can change which inspection is the latest.</span></h4>
+        <div id="fleet-insp-box"><span class="hint">Loading…</span></div></div>
+      </td></tr>`;
   }).join('');
   box.innerHTML = `<div class="table-card" style="overflow-x:auto;"><table class="fleet-table"><thead>${head}</thead><tbody>${rows}</tbody></table></div>`;
 }
 
 function editFleetTurbine(id) {
   ADMIN_FLEET.editing = id;
+  ADMIN_FLEET.inspections = [];
   renderFleetList();
   document.querySelector('#fleet-edit-form input')?.focus();
+  renderFleetCover(id);
+  loadFleetInspections(id);
+}
+
+/* ── Report cover photo of the turbine being edited ── */
+async function fleetCoverUrl(id, fresh) {
+  if (!fresh && ADMIN_FLEET.covers.has(id)) return ADMIN_FLEET.covers.get(id);
+  const res = await fleetRawFetch(`/turbines/${encodeURIComponent(id)}/cover`, { cache: fresh ? 'reload' : 'default' });
+  if (!res.ok) throw new Error('The cover photo could not load.');
+  const url = URL.createObjectURL(await res.blob());
+  if (ADMIN_FLEET.covers.has(id)) URL.revokeObjectURL(ADMIN_FLEET.covers.get(id));
+  ADMIN_FLEET.covers.set(id, url);
+  return url;
+}
+
+function renderFleetCover(id, fresh = false) {
+  const box = document.getElementById('fleet-cover-box');
+  const t = ADMIN_FLEET.turbines.find(x => x.id === id);
+  if (!box || !t) return;
+  const sid = adminEsc(id);
+  box.innerHTML = `<div class="fleet-cover-thumb" id="fleet-cover-thumb">${t.has_cover ? 'Loading…' : 'No photo'}</div>
+    <label class="btn btn-teal fleet-upload">${t.has_cover ? 'Replace photo' : 'Upload photo'}
+      <input type="file" accept="image/jpeg,image/png" hidden onchange="uploadFleetCover('${sid}', this)"></label>
+    ${t.has_cover ? `<button class="btn btn-danger" onclick="removeFleetCover('${sid}')">Remove</button>` : ''}`;
+  if (t.has_cover) {
+    fleetCoverUrl(id, fresh)
+      .then(url => { const th = document.getElementById('fleet-cover-thumb'); if (th && ADMIN_FLEET.editing === id) th.innerHTML = `<img src="${url}" alt="Report cover photo">`; })
+      .catch(() => { const th = document.getElementById('fleet-cover-thumb'); if (th) th.textContent = 'Photo unavailable'; });
+  }
+}
+
+function uploadFleetCover(id, input) {
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+  const status = document.getElementById('fleet-status');
+  if (!['image/jpeg', 'image/png'].includes(file.type)) { status.textContent = 'The cover photo must be a JPEG or PNG image.'; return; }
+  if (file.size > COVER_MAX_BYTES) { status.textContent = 'The photo is over 5 MB. Please use a smaller one.'; return; }
+  fleetGuarded(async () => {
+    const res = await fleetRawFetch(`/turbines/${encodeURIComponent(id)}/cover`, { method: 'PUT', body: file, headers: { 'Content-Type': file.type } });
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `Upload failed (${res.status}).`);
+    const t = ADMIN_FLEET.turbines.find(x => x.id === id);
+    if (t) t.has_cover = 1;
+    renderFleetCover(id, true);
+    status.textContent = `Cover photo saved for ${t?.code || 'the turbine'}. It appears on its report.`;
+  });
+}
+
+function removeFleetCover(id) {
+  const t = ADMIN_FLEET.turbines.find(x => x.id === id);
+  if (!confirm(`Remove the report cover photo of ${t?.code || 'this turbine'}?`)) return;
+  fleetGuarded(async () => {
+    await CompliQApi.request(`/turbines/${encodeURIComponent(id)}/cover`, { method: 'DELETE' });
+    if (ADMIN_FLEET.covers.has(id)) { URL.revokeObjectURL(ADMIN_FLEET.covers.get(id)); ADMIN_FLEET.covers.delete(id); }
+    if (t) t.has_cover = 0;
+    renderFleetCover(id);
+    document.getElementById('fleet-status').textContent = `Cover photo of ${t?.code || 'the turbine'} removed.`;
+  });
+}
+
+/* ── Inspections of the turbine being edited: fix their dates ── */
+async function loadFleetInspections(id) {
+  const box = document.getElementById('fleet-insp-box');
+  try {
+    const list = (await CompliQApi.request(`/turbines/${encodeURIComponent(id)}/inspections${fleetQuery()}`)).inspections || [];
+    if (ADMIN_FLEET.editing !== id) return;
+    ADMIN_FLEET.inspections = list;
+    renderFleetInspections();
+  } catch (e) {
+    if (box) box.innerHTML = `<span class="fleet-edit-error">Could not load inspections: ${adminEsc(e.message)}</span>`;
+  }
+}
+
+function renderFleetInspections() {
+  const box = document.getElementById('fleet-insp-box');
+  if (!box) return;
+  const list = ADMIN_FLEET.inspections;
+  if (!list.length) { box.innerHTML = '<span class="hint">No inspections uploaded for this turbine yet.</span>'; return; }
+  const today = new Date().toISOString().slice(0, 10);
+  box.innerHTML = list.map(i => {
+    const iid = adminEsc(i.id);
+    const published = i.status === 'published';
+    const n = Number(i.detection_count) || 0;
+    return `<div class="fleet-insp-row">
+      <input type="date" data-insp="${iid}" value="${adminEsc(fleetDay(i.inspection_date))}" max="${today}" min="2000-01-01" aria-label="Inspection date">
+      <span class="fleet-insp-status ${published ? '' : 'draft'}">${published ? 'Published' : adminEsc(i.status || 'draft')}</span>
+      <span class="hint">${n} finding${n === 1 ? '' : 's'}${i.worst_cat ? ` · worst CAT ${i.worst_cat}` : ''}</span>
+      <button class="btn btn-teal" onclick="saveFleetInspectionDate('${iid}')">Save date</button>
+    </div>`;
+  }).join('');
+}
+
+function saveFleetInspectionDate(inspId) {
+  const input = document.querySelector(`#fleet-insp-box input[data-insp="${CSS.escape(inspId)}"]`);
+  const insp = ADMIN_FLEET.inspections.find(i => i.id === inspId);
+  const date = input?.value || '';
+  if (!insp || !date || date === fleetDay(insp.inspection_date)) return;
+  fleetGuarded(async () => {
+    const saved = (await CompliQApi.request(`/admin/inspections/${encodeURIComponent(inspId)}`, { method: 'PATCH', body: JSON.stringify({ inspection_date: date }) })).inspection;
+    insp.inspection_date = saved.inspection_date;
+    ADMIN_FLEET.inspections.sort((a, b) => String(b.inspection_date).localeCompare(String(a.inspection_date)));
+    renderFleetInspections();
+    // The "Last inspection" column: the latest published date.
+    const t = ADMIN_FLEET.turbines.find(x => x.id === ADMIN_FLEET.editing);
+    if (t) {
+      const latest = ADMIN_FLEET.inspections.filter(i => i.status === 'published').map(i => fleetDay(i.inspection_date)).sort().pop() || null;
+      t.latest_inspection_date = latest;
+      const cell = document.querySelector(`[data-last-cell="${CSS.escape(t.id)}"]`);
+      if (cell) cell.innerHTML = fleetCell(latest);
+    }
+    document.getElementById('fleet-status').textContent = `Inspection date changed to ${date}.`;
+  });
 }
 
 function cancelFleetEdit() {
@@ -1519,13 +1789,23 @@ async function saveFleetTurbine(id) {
   const serials = [...form.querySelectorAll('input[data-serial]')].map(i => i.value.trim());
   while (serials.length && !serials[serials.length - 1]) serials.pop();
   if (serials.join('\u0001') !== (t.blade_serials || []).join('\u0001')) body.blade_serials = serials;
-  if (!Object.keys(body).length) { cancelFleetEdit(); return; }
+  const clientId = form.querySelector('select[data-client]')?.value || null;
+  const clientChanged = clientId !== (t.client_id || null);
+  if (!Object.keys(body).length && !clientChanged) { cancelFleetEdit(); return; }
   const btn = document.getElementById('fleet-save-btn');
   btn.disabled = true;
   error.textContent = '';
   try {
-    const saved = (await CompliQApi.request(`/admin/turbines/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) })).turbine;
-    Object.assign(t, saved);
+    if (Object.keys(body).length) {
+      const saved = (await CompliQApi.request(`/admin/turbines/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) })).turbine;
+      Object.assign(t, saved);
+    }
+    if (clientChanged) {
+      await CompliQApi.request(`/turbines/${encodeURIComponent(id)}/client`, { method: 'PUT', body: JSON.stringify({ client_id: clientId }) });
+      t.client_id = clientId;
+      t.client_name = ADMIN_FLEET.clients.find(c => c.id === clientId)?.name || null;
+      await reloadFleetClients();                          // turbine counts per client
+    }
     ADMIN_FLEET.editing = null;
     renderFleetList();
     document.getElementById('fleet-status').textContent = `Saved ${t.code}.`;

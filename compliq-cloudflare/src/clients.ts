@@ -1,12 +1,16 @@
 // Clients of an organization, the client each turbine belongs to, and each turbine's report cover photo.
+// Changes: global admin only (admin console, Fleet tab). Reads: anyone in the organization.
 // Sign-in and the wind-sector check come from the path list at the top of inspections.ts ("/clients",
 // "/clients/*", "/turbines/*"), which index.ts mounts before this router.
 import { Hono } from "hono";
-import { type Env, type C, type User, isGlobalAdmin, canManageOrg, canWriteFleetData, fail, readJson, str, checkText } from "./auth";
+import { type Env, type C, type User, isGlobalAdmin, fail, readJson, str, checkText } from "./auth";
 
 export const clients = new Hono<Env>();
 
 const MAX_COVER_BYTES = 5_000_000;
+// Clients, a turbine's client and its report cover photo are managed by the REUDE admin in the admin console
+// (Fleet tab). Everyone can still read them: the organization's report shows the client and the cover photo.
+const ADMIN_ONLY = "Clients and report cover photos are managed by REUDE in the admin console.";
 const NAME_MAX = 120;
 
 /** The organization a request acts on: your own, or for the global admin the one named by ?org_id=. */
@@ -44,7 +48,7 @@ clients.get("/clients", async (c) => {
 
 clients.post("/clients", async (c) => {
   const u = c.get("user");
-  if (!canManageOrg(u)) fail(403, "Only an Administrator can manage clients.");
+  if (!isGlobalAdmin(u)) fail(403, ADMIN_ONLY);
   const org = orgFor(c, u, true)!;
   const body = await readJson(c);
   const name = clientName(body.name);
@@ -60,7 +64,7 @@ clients.post("/clients", async (c) => {
 
 clients.patch("/clients/:id", async (c) => {
   const u = c.get("user");
-  if (!canManageOrg(u)) fail(403, "Only an Administrator can manage clients.");
+  if (!isGlobalAdmin(u)) fail(403, ADMIN_ONLY);
   const name = clientName((await readJson(c)).name);
   let changed = 0;
   try {
@@ -76,7 +80,7 @@ clients.patch("/clients/:id", async (c) => {
 
 clients.delete("/clients/:id", async (c) => {
   const u = c.get("user");
-  if (!canManageOrg(u)) fail(403, "Only an Administrator can manage clients.");
+  if (!isGlobalAdmin(u)) fail(403, ADMIN_ONLY);
   // Turbines of this client are left without one (turbines.client_id ON DELETE SET NULL).
   const { changes } = (await c.env.DB.prepare("DELETE FROM clients WHERE id = ? AND (? = 1 OR org_id = ?)")
     .bind(c.req.param("id"), isGlobalAdmin(u) ? 1 : 0, u.org_id).run()).meta;
@@ -87,7 +91,7 @@ clients.delete("/clients/:id", async (c) => {
 // ---------- a turbine's client ----------
 clients.put("/turbines/:id/client", async (c) => {
   const u = c.get("user");
-  if (!canWriteFleetData(u)) fail(403, "Your role cannot change turbines.");
+  if (!isGlobalAdmin(u)) fail(403, ADMIN_ONLY);
   const turbine = await ownedTurbine(c, u);
   if (!turbine) fail(404, "Turbine not found.");
   const raw = (await readJson(c)).client_id;
@@ -111,7 +115,7 @@ function imageType(bytes: Uint8Array): { ext: "jpg" | "png"; type: string } | nu
 
 clients.put("/turbines/:id/cover", async (c) => {
   const u = c.get("user");
-  if (!canWriteFleetData(u)) fail(403, "Your role cannot change turbines.");
+  if (!isGlobalAdmin(u)) fail(403, ADMIN_ONLY);
   const turbine = await ownedTurbine(c, u);
   if (!turbine) fail(404, "Turbine not found.");
   if (Number(c.req.header("content-length") ?? 0) > MAX_COVER_BYTES) fail(413, "The photo is over 5 MB. Please use a smaller one.");
@@ -138,7 +142,7 @@ clients.get("/turbines/:id/cover", async (c) => {
 
 clients.delete("/turbines/:id/cover", async (c) => {
   const u = c.get("user");
-  if (!canWriteFleetData(u)) fail(403, "Your role cannot change turbines.");
+  if (!isGlobalAdmin(u)) fail(403, ADMIN_ONLY);
   const turbine = await ownedTurbine(c, u);
   if (!turbine) fail(404, "Turbine not found.");
   if (turbine!.cover_image_key) {

@@ -1256,6 +1256,7 @@ body {
 .fleet-pop-head strong { font-size: 0.92rem; }
 .fleet-pop-head span, .fleet-turbine-pop p { margin: 0; font-size: 0.78rem; color: #afdde5; }
 .fleet-pop-health { display: flex; flex-direction: column; gap: 4px; font-size: 0.8rem; font-weight: 700; }
+.fleet-turbine-pop p.fleet-pop-basis { font-size: 0.72rem; line-height: 1.35; opacity: 0.85; }
 .fleet-turbine-pop .view-btn { align-self: flex-start; }
 [data-theme="light"] .fleet-turbine-pop {
   background: #fff;
