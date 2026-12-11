@@ -683,9 +683,19 @@ function canSeeInspectionsTab() {
 }
 
 
-/** "70% Health", or "Not inspected" for an Inspection Studio turbine with no published inspection yet. */
+/**
+ * A turbine's health as text. Turbines from published inspections use the health index (one decimal, so close
+ * turbines stay apart: 69.1% vs 68.8%); REUDE's demo and hand-entered turbines keep their whole numbers.
+ */
+function healthPct(t) {
+  const h = Number(t?.health);
+  if (!Number.isFinite(h)) return '—';
+  return (t?.source === 'inspection-studio' ? h.toFixed(1) : String(t.health)) + '%';
+}
+
+/** "69.1% Health", or "Not inspected" for an Inspection Studio turbine with no published inspection yet. */
 function healthText(t) {
-  return t?.notInspected ? 'Not inspected' : `${t?.health}% Health`;
+  return t?.notInspected ? 'Not inspected' : `${healthPct(t)} Health`;
 }
 
 /**
@@ -5510,6 +5520,7 @@ function renderHealthChart() {
         tooltip: {
           ...chartTooltipOpts(theme),
           callbacks: {
+            label: (ctx) => ` Health Index: ${healthPct(turbines[ctx.dataIndex])}`,
             afterLabel: (ctx) => {
               const t = turbines[ctx.dataIndex];
               if (!t) return '';
@@ -5891,7 +5902,7 @@ const MQTT_EVENTS = [
   { type: 'Heartbeat', severity: 0, template: (t) => `${t.assetId} • ω=${t.rpm}rpm • v=${t.windSpeed}m/s • P=${t.power}MW` },
   { type: 'Anomaly', severity: 4, template: (t) => `ANOMALY_DETECT • asset=${t.assetId} • type=Crack • conf=0.${Math.floor(Math.random()*20+70)} • sev=${Math.floor(Math.random()*2+3)}` },
   { type: 'Alert', severity: 3, template: (t) => `THRESHOLD_BREACH • ${t.assetId} • param=vibration_rms • val=${(3.2 + Math.random()*2).toFixed(2)}g • limit=3.0g` },
-  { type: 'Ok', severity: 0, template: (t) => `STATUS_OK • ${t.assetId} • health=${t.health}% • uptime=99.7%` },
+  { type: 'Ok', severity: 0, template: (t) => `STATUS_OK • ${t.assetId} • health=${healthPct(t)} • uptime=99.7%` },
 ];
 
 function addMQTTLog(customData) {
@@ -6018,12 +6029,12 @@ function processAIQuery(q) {
   if (query.includes('lowest health') || query.includes('worst')) {
     const worst = [...rated].sort((a,b) => a.health - b.health)[0];
     if (!worst) return 'No inspected turbines yet.';
-    return `Lowest health: <strong>${turbineLabel(worst)}</strong><br>Health: ${worst.health}% | Status: ${worst.status.toUpperCase()}<br>Anomalies: ${worst.anomalies}<br>Location: ${worst.location}`;
+    return `Lowest health: <strong>${turbineLabel(worst)}</strong><br>Health: ${healthPct(worst)} | Status: ${worst.status.toUpperCase()}<br>Anomalies: ${worst.anomalies}<br>Location: ${worst.location}`;
   }
   if (query.includes('turbine 3') || query.includes('wtg-003') || query.includes('gujarat')) {
     const t = db.turbines.find(t=>t.assetId==='WTG-003');
     if (!t) return 'Turbine WTG-003 not found.';
-    return `<strong>WTG-003 — ${t.name}</strong><br>Health: ${t.health}%<br>Status: ${t.status.toUpperCase()}<br>Anomalies: ${t.anomalies}<br>Location: ${t.location}`;
+    return `<strong>WTG-003 — ${t.name}</strong><br>Health: ${healthPct(t)}<br>Status: ${t.status.toUpperCase()}<br>Anomalies: ${t.anomalies}<br>Location: ${t.location}`;
   }
   if (query.includes('action') || query.includes('recommend')) {
     const pending = db.defects.filter(d => d.status === 'Pending').slice(0,4);
@@ -6064,7 +6075,7 @@ function processAIQuery(q) {
   if (matchedT) {
     const defs = db.defects.filter(d => d.assetId === matchedT.id);
     return `<strong>${turbineLabel(matchedT)}</strong><br>
-      Health: ${matchedT.health}% | Status: ${matchedT.status.toUpperCase()}<br>
+      Health: ${healthPct(matchedT)} | Status: ${matchedT.status.toUpperCase()}<br>
       Location: ${matchedT.location}<br>
       Defects: ${defs.length} | Anomalies: ${matchedT.anomalies}<br>
       Last Inspection: ${matchedT.lastInspection}`;

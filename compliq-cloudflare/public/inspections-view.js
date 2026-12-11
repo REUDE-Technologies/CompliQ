@@ -350,7 +350,7 @@
    *   2. Damage load L = sum of weight x count, weights growing x5 per CAT (exponential category scoring); a
    *      worsening finding counts one CAT higher (growth moves a finding up a category).
    *   3. health = top - width x L / (L + K), K = 20 x weight of the worst CAT: 20 findings at the worst category
-   *      take the turbine halfway down its band.
+   *      take the turbine halfway down its band. Rounded to one decimal.
    */
   const HEALTH_BANDS = { 1: [99, 90], 2: [89, 80], 3: [79, 65], 4: [64, 40], 5: [39, 0] };   // [top, bottom]
   const CAT_WEIGHT = [0, 1, 5, 25, 125, 625];                                             // index = CAT
@@ -370,7 +370,7 @@
     }
     const [top, bottom] = HEALTH_BANDS[Math.min(5, worst)];
     const k = HEALTH_HALF * CAT_WEIGHT[Math.min(5, worst)];
-    return Math.round(top - (top - bottom) * (load / (load + k)));
+    return Math.round((top - (top - bottom) * (load / (load + k))) * 10) / 10;   // one decimal: close turbines stay apart
   }
 
   /** What the health number is made of, for tooltips and cards. */
