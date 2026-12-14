@@ -3544,7 +3544,7 @@ input[type=range] { width: 90px; accent-color: var(--c-teal); }
   color: var(--c-muted);
 }
 .asset-poc-viewport.empty::after {
-  content: 'No station image for this surface and point in the Gamesa G97 folder';
+  content: 'No image found';
   position: absolute;
   inset: 12px;
   display: flex;
