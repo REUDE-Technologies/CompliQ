@@ -29,8 +29,9 @@ async function ownedInspection(db: D1Database, u: User, id: string) {
                       WHERE i.id = ? AND (? = 1 OR i.org_id = ?)`)
     .bind(id, isGlobalAdmin(u) ? 1 : 0, u.org_id).first<InspectionRow>();
 }
-const visible = (u: User, i: InspectionRow | null) =>
-  !!i && (i.status === "published" || canReview(u));
+// Only published inspections are shown, to everyone (admins included). Drafts belong to the Inspection Studio, which
+// uploads photos first and publishes once the model has run and the findings are approved.
+const visible = (_u: User, i: InspectionRow | null) => !!i && i.status === "published";
 
 // ---------- turbines and fleet ----------
 // Global admin sees every organization (or one with ?org_id=); everyone else only their own.
@@ -121,9 +122,9 @@ inspections.get("/turbines/:id/inspections", async (c) => {
             (SELECT MAX(COALESCE(d.severity, d.severity_suggested)) FROM detections d
               WHERE d.inspection_id = i.id AND d.review_status != 'rejected') AS worst_cat
        FROM inspections i JOIN turbines t ON t.id = i.turbine_id
-      WHERE i.turbine_id = ? AND (? IS NULL OR t.org_id = ?) AND (i.status = 'published' OR ? = 1)
+      WHERE i.turbine_id = ? AND (? IS NULL OR t.org_id = ?) AND i.status = 'published'
       ORDER BY i.inspection_date DESC`)
-    .bind(c.req.param("id"), org, org, canReview(u) ? 1 : 0).all();
+    .bind(c.req.param("id"), org, org).all();
   return c.json({ inspections: results });
 });
 
@@ -375,7 +376,7 @@ inspections.patch("/detections/:id", async (c) => {
   if (b.note != null) b.note = String(b.note).slice(0, 2000);
   const d = await c.env.DB.prepare(
     `SELECT d.* FROM detections d JOIN inspections i ON i.id = d.inspection_id
-      WHERE d.id = ? AND (? = 1 OR i.org_id = ?)`).bind(c.req.param("id"), isGlobalAdmin(u) ? 1 : 0, u.org_id)
+      WHERE d.id = ? AND i.status = 'published' AND (? = 1 OR i.org_id = ?)`).bind(c.req.param("id"), isGlobalAdmin(u) ? 1 : 0, u.org_id)
     .first<{ id: string; point_id: number; class: string; severity: number | null; review_status: string }>();
   if (!d) return c.json({ error: "Not found" }, 404);
   const range = await c.env.DB.prepare("SELECT cat_min, cat_max FROM defect_classes WHERE code = ?")

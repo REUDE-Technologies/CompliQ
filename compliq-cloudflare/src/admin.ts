@@ -363,11 +363,12 @@ admin.patch("/turbines/:id", requireGlobalAdmin, async (c) => {
 admin.patch("/inspections/:id", requireGlobalAdmin, async (c) => {
   const db = c.env.DB;
   const insp = await db.prepare(
-    `SELECT i.id, i.org_id, i.inspection_date, t.code, o.name AS org_name, o.is_platform
+    `SELECT i.id, i.org_id, i.inspection_date, i.status, t.code, o.name AS org_name, o.is_platform
        FROM inspections i JOIN turbines t ON t.id = i.turbine_id JOIN organizations o ON o.id = i.org_id
       WHERE i.id = ?`).bind(c.req.param("id"))
-    .first<{ id: string; org_id: string; inspection_date: string; code: string; org_name: string; is_platform: number }>();
-  if (!insp) fail(404, "Inspection not found.");
+    .first<{ id: string; org_id: string; inspection_date: string; status: string; code: string; org_name: string; is_platform: number }>();
+  // Drafts are the Inspection Studio's until they are published; only published inspections are edited here.
+  if (!insp || insp.status !== "published") fail(404, "Inspection not found.");
   if (insp!.is_platform) fail(403, `Inspections of ${insp!.org_name} are not edited here.`);
   const date = str((await readJson(c)).inspection_date, 11);
   const parsed = /^\d{4}-\d{2}-\d{2}$/.test(date) ? new Date(`${date}T00:00:00Z`) : null;
