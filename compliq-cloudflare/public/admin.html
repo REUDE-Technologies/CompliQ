@@ -1948,11 +1948,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
   renderOverview();
   updatePendingBadge();
-  // Keep overview figures current while the admin page remains open, and
+  // Keep overview figures current while the admin page remains open (every 2 minutes), and
   // refresh immediately when the user returns to this browser tab.
   window.setInterval(() => {
     if (!document.hidden) refreshAdminOverview();
-  }, 30000);
+  }, 120000);
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && activeTab === 'overview') refreshAdminOverview();
   });

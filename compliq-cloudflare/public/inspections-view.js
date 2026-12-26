@@ -18,8 +18,9 @@
   const S = {
     ready: false, turbines: [], org: '', turbineId: null, inspections: [], inspectionId: null, data: null,
     points: new Map(), byCode: new Map(), dets: new Map(), pointId: null, classes: {}, levels: { ...CAT_FALLBACK },
-    images: new Map(), filter: 'all', showBoxes: true
+    images: new Map(), filter: 'all', showBoxes: true, loadedAt: 0
   };
+  const REUSE_MS = 60000;   // reopening the tab within a minute reuses the turbine list (Refresh always reloads)
 
   const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const $ = (sel, root = document) => root.querySelector(sel);
@@ -70,6 +71,7 @@
     const root = document.getElementById('insp-root');
     if (!root) return;
     if (!S.ready) { shell(root); S.ready = true; await loadReference(); }
+    if (S.loadedAt && Date.now() - S.loadedAt < REUSE_MS) return;
     await loadTurbines(false);
   }
 
@@ -79,6 +81,7 @@
     try { turbines = (await api('/turbines')).turbines || []; }
     catch (e) { $('#insp-main').innerHTML = `<div class="panel insp-empty"><p>Could not load inspections: ${esc(e.message)}</p></div>`; return; }
     S.turbines = turbines;
+    S.loadedAt = Date.now();
     const orgs = [...new Map(turbines.map((t) => [t.org_id, t.org_name])).entries()];
     const wrap = $('#insp-orgwrap');
     wrap.hidden = orgs.length < 2;

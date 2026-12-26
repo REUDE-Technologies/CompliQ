@@ -2,6 +2,7 @@
 import { Hono } from "hono";
 import { type Env, type C, type User, requireUser, isGlobalAdmin, canReview, now, fail, readJson } from "./auth";
 import { sha256 } from "./security";
+import { sendStoredFile } from "./files";
 
 export const inspections = new Hono<Env>();
 for (const path of ["/classes", "/severity-levels", "/turbines", "/turbines/*", "/analytics/*", "/fleet/*", "/inspections",
@@ -16,10 +17,16 @@ for (const path of ["/classes", "/severity-levels", "/turbines", "/turbines/*", 
 }
 
 // ---------- reference data ----------
-inspections.get("/classes", async (c) =>
-  c.json({ classes: (await c.env.DB.prepare("SELECT code, label, cat_min, cat_max FROM defect_classes").all()).results }));
-inspections.get("/severity-levels", async (c) =>
-  c.json({ levels: (await c.env.DB.prepare("SELECT cat, name, condition, action, colour FROM severity_levels ORDER BY cat").all()).results }));
+// Defect names and CAT levels change only with a migration: the browser may keep them for an hour.
+const REFERENCE_CACHE = "private, max-age=3600";
+inspections.get("/classes", async (c) => {
+  c.header("cache-control", REFERENCE_CACHE);
+  return c.json({ classes: (await c.env.DB.prepare("SELECT code, label, cat_min, cat_max FROM defect_classes").all()).results });
+});
+inspections.get("/severity-levels", async (c) => {
+  c.header("cache-control", REFERENCE_CACHE);
+  return c.json({ levels: (await c.env.DB.prepare("SELECT cat, name, condition, action, colour FROM severity_levels ORDER BY cat").all()).results });
+});
 
 // ---------- reading inspections (organization-scoped) ----------
 type InspectionRow = { id: string; org_id: string; turbine_id: string; status: string; inspection_date: string };
@@ -38,17 +45,45 @@ const visible = (_u: User, i: InspectionRow | null) => !!i && i.status === "publ
 const orgScope = (c: C, u: User) => (isGlobalAdmin(u) ? c.req.query("org_id") ?? null : u.org_id);
 const LATEST = `(SELECT id FROM inspections WHERE turbine_id = t.id AND status = 'published'
                   ORDER BY inspection_date DESC LIMIT 1)`;
-/** Non-rejected findings of the turbine's latest published inspection (`li`), with their CAT, trend and blade. */
-const LIVE_FINDINGS = `(SELECT COALESCE(d.severity, d.severity_suggested, 1) AS cat, d.trend, p.blade
-                          FROM detections d JOIN inspection_points p ON p.id = d.point_id
-                         WHERE d.inspection_id = li.id AND d.review_status != 'rejected')`;
+
+/**
+ * The latest published inspection of each turbine in scope (org = null: every organization), then its non-rejected
+ * findings read ONCE and grouped per inspection. The old query read each turbine's findings five times.
+ * `where` filters turbines by organization with a plain `t.org_id = ?1`, which can use an index (the old
+ * `(? IS NULL OR t.org_id = ?)` could not).
+ */
+const scopeWhere = (org: string | null, col = "t.org_id") => (org == null ? "" : `WHERE ${col} = ?1`);
+const bindScope = (stmt: D1PreparedStatement, org: string | null) => (org == null ? stmt : stmt.bind(org));
 
 inspections.get("/turbines", async (c) => {
   const org = orgScope(c, c.get("user"));
   // Turbine details come from migration 0002 (added by the ML team's Inspection Studio); the dashboard merges
   // these turbines into its fleet list and shows their inspections on the Inspections tab.
-  const { results } = await c.env.DB.prepare(
-    `SELECT t.id, t.org_id, o.name AS org_name, t.code, t.name, t.site, t.state, t.latitude, t.longitude,
+  const { results } = await bindScope(c.env.DB.prepare(
+    `WITH latest AS MATERIALIZED (   -- computed once, then used twice below
+       SELECT t.id AS turbine_id, ${LATEST} AS inspection_id FROM turbines t ${scopeWhere(org)}
+     ),
+     -- Non-rejected findings of those inspections. cat = reviewer's CAT, else the model's, else 1 (as before);
+     -- raw_cat has no fallback, for worst_cat (as before).
+     f AS (
+       SELECT d.inspection_id, COALESCE(d.severity, d.severity_suggested) AS raw_cat,
+              COALESCE(d.severity, d.severity_suggested, 1) AS cat, d.trend, p.blade
+         FROM detections d JOIN inspection_points p ON p.id = d.point_id
+        WHERE d.inspection_id IN (SELECT inspection_id FROM latest) AND d.review_status != 'rejected'
+     ),
+     -- For the dashboard's health index (docs/analytics.md, section 3): findings per CAT 1-5, how many of them are
+     -- worsening, and each blade's worst CAT (A, B, C).
+     agg AS (
+       SELECT inspection_id, MAX(raw_cat) AS worst_cat, COUNT(*) AS defects,
+              json_array(SUM(cat = 1), SUM(cat = 2), SUM(cat = 3), SUM(cat = 4), SUM(cat = 5)) AS cat_counts,
+              json_array(SUM(cat = 1 AND trend = 'worsening'), SUM(cat = 2 AND trend = 'worsening'),
+                         SUM(cat = 3 AND trend = 'worsening'), SUM(cat = 4 AND trend = 'worsening'),
+                         SUM(cat = 5 AND trend = 'worsening')) AS worsening_counts,
+              json_array(MAX(CASE WHEN blade = 1 THEN cat END), MAX(CASE WHEN blade = 2 THEN cat END),
+                         MAX(CASE WHEN blade = 3 THEN cat END)) AS blade_worst
+         FROM f GROUP BY inspection_id
+     )
+     SELECT t.id, t.org_id, o.name AS org_name, t.code, t.name, t.site, t.state, t.latitude, t.longitude,
             t.manufacturer, t.model, t.blade_length_m, t.rotor_diameter_m, t.hub_height_m, t.rated_power_mw,
             t.commissioned_year, t.status, t.client_id, cl.name AS client_name,
             (t.cover_image_key IS NOT NULL) AS has_cover,
@@ -56,23 +91,15 @@ inspections.get("/turbines", async (c) => {
               AS blade_serials,
             li.id AS latest_inspection_id, li.inspection_date AS latest_inspection_date,
             li.image_count AS latest_image_count, li.package_status AS latest_package_status,
-            (SELECT MAX(COALESCE(d.severity, d.severity_suggested)) FROM detections d
-              WHERE d.inspection_id = li.id AND d.review_status != 'rejected') AS worst_cat,
-            (SELECT COUNT(*) FROM detections d WHERE d.inspection_id = li.id AND d.review_status != 'rejected') AS defects,
-            -- For the dashboard's health index (docs/analytics.md, section 3): findings per CAT 1-5, how many of
-            -- them are worsening, and each blade's worst CAT (A, B, C). CAT = reviewer's, else the model's, else 1.
-            (SELECT json_array(COALESCE(SUM(f.cat = 1), 0), COALESCE(SUM(f.cat = 2), 0), COALESCE(SUM(f.cat = 3), 0),
-                               COALESCE(SUM(f.cat = 4), 0), COALESCE(SUM(f.cat = 5), 0))
-               FROM ${LIVE_FINDINGS} f) AS cat_counts,
-            (SELECT json_array(COALESCE(SUM(f.cat = 1), 0), COALESCE(SUM(f.cat = 2), 0), COALESCE(SUM(f.cat = 3), 0),
-                               COALESCE(SUM(f.cat = 4), 0), COALESCE(SUM(f.cat = 5), 0))
-               FROM ${LIVE_FINDINGS} f WHERE f.trend = 'worsening') AS worsening_counts,
-            (SELECT json_array(MAX(CASE WHEN f.blade = 1 THEN f.cat END), MAX(CASE WHEN f.blade = 2 THEN f.cat END),
-                               MAX(CASE WHEN f.blade = 3 THEN f.cat END))
-               FROM ${LIVE_FINDINGS} f) AS blade_worst
-       FROM turbines t JOIN organizations o ON o.id = t.org_id LEFT JOIN clients cl ON cl.id = t.client_id
-                        LEFT JOIN inspections li ON li.id = ${LATEST}
-      WHERE (? IS NULL OR t.org_id = ?) ORDER BY o.name, t.code`).bind(org, org).all();
+            a.worst_cat, COALESCE(a.defects, 0) AS defects,
+            COALESCE(a.cat_counts, json_array(0, 0, 0, 0, 0)) AS cat_counts,
+            COALESCE(a.worsening_counts, json_array(0, 0, 0, 0, 0)) AS worsening_counts,
+            COALESCE(a.blade_worst, json_array(NULL, NULL, NULL)) AS blade_worst
+       FROM latest l JOIN turbines t ON t.id = l.turbine_id JOIN organizations o ON o.id = t.org_id
+                     LEFT JOIN clients cl ON cl.id = t.client_id
+                     LEFT JOIN inspections li ON li.id = l.inspection_id
+                     LEFT JOIN agg a ON a.inspection_id = li.id
+      ORDER BY o.name, t.code`), org).all();
   const json = (v: unknown, empty: unknown[]) => { try { return v == null ? empty : JSON.parse(String(v)); } catch { return empty; } };
   return c.json({ turbines: results.map((t) => ({
     ...t,
@@ -85,22 +112,24 @@ inspections.get("/turbines", async (c) => {
 
 // Analytics uses the most recent published inspection per turbine so old inspections don't inflate active counts.
 // The organization scope comes from the authenticated user (global admins may request an org_id filter).
+// The latest inspection is looked up once per turbine (index idx_inspections_latest) instead of once per finding.
 inspections.get("/analytics/anomalies", async (c) => {
   const org = orgScope(c, c.get("user"));
-  const { results } = await c.env.DB.prepare(
-    `SELECT d.id, d.class AS type, COALESCE(d.severity, d.severity_suggested, 1) AS severity,
+  const { results } = await bindScope(c.env.DB.prepare(
+    `WITH latest AS (
+       SELECT (SELECT li.id FROM inspections li WHERE li.turbine_id = t.id AND li.status = 'published'
+                ORDER BY li.inspection_date DESC, li.published_at DESC, li.id DESC LIMIT 1) AS id
+         FROM turbines t
+     )
+     SELECT d.id, d.class AS type, COALESCE(d.severity, d.severity_suggested, 1) AS severity,
             d.review_status AS status, d.source, i.turbine_id AS turbineId, t.code AS assetCode,
             i.inspection_date AS inspDate
-       FROM detections d
-       JOIN inspections i ON i.id = d.inspection_id
+       FROM latest l
+       JOIN inspections i ON i.id = l.id
+       JOIN detections d ON d.inspection_id = i.id
        JOIN turbines t ON t.id = i.turbine_id
-      WHERE i.status = 'published'
-        AND i.id = (SELECT latest.id FROM inspections latest
-                     WHERE latest.turbine_id = i.turbine_id AND latest.status = 'published'
-                     ORDER BY latest.inspection_date DESC, latest.published_at DESC, latest.id DESC LIMIT 1)
-        AND COALESCE(d.review_status, 'pending') != 'rejected'
-        AND (? IS NULL OR i.org_id = ?)
-      ORDER BY i.inspection_date DESC, t.code, d.id`).bind(org, org).all();
+      ${scopeWhere(org, "i.org_id")} ${org == null ? "WHERE" : "AND"} COALESCE(d.review_status, 'pending') != 'rejected'
+      ORDER BY i.inspection_date DESC, t.code, d.id`), org).all();
   return c.json({ defects: results });
 });
 
@@ -174,11 +203,7 @@ inspections.get("/points/:id/image", async (c) => {
     .bind(Number(c.req.param("id")), isGlobalAdmin(u) ? 1 : 0, u.org_id)
     .first<InspectionRow & { image_key: string | null }>();
   if (!row?.image_key || !visible(u, row)) return c.json({ error: "Not found" }, 404);
-  const obj = await c.env.FILES.get(row.image_key);
-  if (!obj) return c.json({ error: "Image missing" }, 404);
-  return new Response(obj.body, {
-    headers: { "content-type": "image/webp", "cache-control": "private, max-age=86400", etag: obj.httpEtag },
-  });
+  return (await sendStoredFile(c, row.image_key, () => "image/webp")) ?? c.json({ error: "Image missing" }, 404);
 });
 
 // ---------- upload: create -> images -> complete ----------

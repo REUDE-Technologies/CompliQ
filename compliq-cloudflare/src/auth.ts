@@ -169,6 +169,9 @@ export async function userFromToken(db: D1Database, token: string) {
 const WHILE_TEMPORARY = new Set(["GET /api/account", "GET /api/auth/me", "POST /api/account/password", "POST /api/auth/logout"]);
 
 export const requireUser: MiddlewareHandler<Env> = async (c, next) => {
+  // Some routes match two registrations (e.g. "/turbines" and "/turbines/*"): the session was already checked
+  // for this request, so skip the second database lookup. Only this middleware sets "user".
+  if (c.get("user")) return next();
   const { token, viaCookie } = sessionToken(c);
   if (!token) fail(401, "Please sign in to continue.");
   checkOrigin(c, viaCookie);
