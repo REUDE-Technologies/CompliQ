@@ -148,7 +148,8 @@ inspections.get("/inspections/:id/points", async (c) => {
   const [points, detections, blades] = await c.env.DB.batch([
     c.env.DB.prepare(
       `SELECT id, position_code, component, blade, side, point, zone, distance_m, captured_at, drone_altitude_m,
-              status, reason, image_width, image_height, mm_per_px, detection_count, max_severity
+              status, reason, image_width, image_height, mm_per_px, detection_count, max_severity,
+              (image_key IS NOT NULL) AS has_image
          FROM inspection_points WHERE inspection_id = ?
         ORDER BY CASE component WHEN 'blade' THEN 0 WHEN 'nacelle' THEN 1 ELSE 2 END, blade,
                  CASE side WHEN 'SS' THEN 0 WHEN 'LE' THEN 1 WHEN 'PS' THEN 2 ELSE 3 END, point`).bind(id),

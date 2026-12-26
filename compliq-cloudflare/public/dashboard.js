@@ -510,7 +510,8 @@ function orgInspectionData(raw, labels) {
     if (!blade || !p.side || !index) return;
     const key = `${blade}-${p.side}-${index}`;
     points.set(p.id, { blade, surface: p.side, index, key });
-    if (p.status === 'inspected') pointIdByKey[key] = p.id;
+    // Only points with a stored photo get an image URL (older API responses have no has_image: trust the status).
+    if (p.status === 'inspected' && (p.has_image === undefined || Number(p.has_image) === 1)) pointIdByKey[key] = p.id;
   });
   (raw?.detections || []).forEach(d => {
     const p = points.get(d.point_id);
@@ -7150,7 +7151,14 @@ function buildPocPoints(turbine) {
       });
     }
   });
+  // A surface where not one point has a photo is shown disabled (a few missing points stay clickable).
+  points.emptySurfaces = new Set(POC_SURFACES.filter(s => !points.some(p => p.surface === s && p.stationImage)));
+  points.forEach(p => { p.disabled = points.emptySurfaces.has(p.surface); });
   return points;
+}
+
+function emptySurfaceTitle(surface, turbine) {
+  return `No images for ${surface} on ${bladeDisplayName(activeBladeLetter(), turbine)}`;
 }
 
 function getSelectedPocPoint(turbine) {
@@ -7328,8 +7336,11 @@ function bladeProfileSvgMarkup(span, points, turbine) {
   const unit = pocToSvg(BLADE_PROFILE_DRAW.rulerX, -2.55);
   ticks.push(`<text x="${unit.x.toFixed(2)}" y="${unit.y.toFixed(2)}" class="bp-ruler-unit" text-anchor="middle">${escHtml('m')}</text>`);
 
+  const emptySurfaces = points.emptySurfaces || new Set();
   const blades = POC_SURFACES.map(kind => {
     const cx = POC_SURFACE_CX[kind];
+    const empty = emptySurfaces.has(kind);
+    const emptyTitle = empty ? `<title>${escHtml(emptySurfaceTitle(kind, turbine))}</title>` : '';
     const tabW = 4.9;
     const tabH = 3.2;
     const tab = pocToSvg(cx - tabW / 2, span + 1.05 + tabH);
@@ -7337,21 +7348,22 @@ function bladeProfileSvgMarkup(span, points, turbine) {
     const spineA = pocToSvg(cx, 0);
     const spineB = pocToSvg(cx, span);
     return `
-      <path class="bp-blade" data-surface="${kind}" d="${bladePlanformPath(cx, kind, span)}"/>
+      <path class="bp-blade${empty ? ' is-empty' : ''}" data-surface="${kind}" d="${bladePlanformPath(cx, kind, span)}">${emptyTitle}</path>
       <line class="bp-spine" x1="${spineA.x.toFixed(2)}" y1="${spineA.y.toFixed(2)}" x2="${spineB.x.toFixed(2)}" y2="${spineB.y.toFixed(2)}"/>
-      <rect class="bp-tab" x="${tab.x.toFixed(2)}" y="${tab.y.toFixed(2)}" width="${tabW}" height="${tabH}" rx="0.4"/>
-      <text class="bp-tab-label" x="${label.x.toFixed(2)}" y="${label.y.toFixed(2)}" text-anchor="middle" dominant-baseline="middle">${kind}</text>`;
+      <rect class="bp-tab${empty ? ' is-empty' : ''}" x="${tab.x.toFixed(2)}" y="${tab.y.toFixed(2)}" width="${tabW}" height="${tabH}" rx="0.4">${emptyTitle}</rect>
+      <text class="bp-tab-label${empty ? ' is-empty' : ''}" x="${label.x.toFixed(2)}" y="${label.y.toFixed(2)}" text-anchor="middle" dominant-baseline="middle">${kind}</text>`;
   }).join('');
 
   const dots = points.map(p => {
     const s = pocToSvg(POC_SURFACE_CX[p.surface], p.metres);
     const on = p.surface === STATE.pocSurface && p.pointIndex === STATE.pocPointIndex;
-    const title = `${p.surface} ${p.point} · ${formatRadial(p, turbine)}${p.defectLabel ? ' · ' + p.defectLabel : ''}`;
-    return `<circle class="asset-bp-hotspot${p.flagged ? ' has-finding' : ''}${on ? ' active' : ''}"
+    const title = p.disabled ? emptySurfaceTitle(p.surface, turbine)
+      : `${p.surface} ${p.point} · ${formatRadial(p, turbine)}${p.defectLabel ? ' · ' + p.defectLabel : ''}`;
+    return `<circle class="asset-bp-hotspot${p.flagged ? ' has-finding' : ''}${on ? ' active' : ''}${p.disabled ? ' is-disabled' : ''}"
       data-surface="${p.surface}" data-point="${p.pointIndex}"
       cx="${s.x.toFixed(2)}" cy="${s.y.toFixed(2)}" r="${on ? '0.68' : '0.58'}"
       style="${p.flagged ? '--finding:' + p.color : ''}"
-      role="button" tabindex="0" aria-label="${escHtml(title)}">
+      role="button" tabindex="${p.disabled ? '-1' : '0'}" aria-disabled="${p.disabled ? 'true' : 'false'}" aria-label="${escHtml(title)}">
       <title>${escHtml(title)}</title>
     </circle>`;
   }).join('');
@@ -7437,12 +7449,19 @@ async function renderBladeAPocProfile(epoch = STATE.assetEpoch) {
   const spanLabel = document.getElementById('asset-poc-span-label');
   if (spanLabel) spanLabel.textContent = span + ' m';
 
-  container.querySelectorAll('.asset-bp-hotspot').forEach(btn => {
+  container.querySelectorAll('.asset-bp-hotspot:not(.is-disabled)').forEach(btn => {
     btn.addEventListener('click', () => selectAssetPocPoint(btn.dataset.surface, Number(btn.dataset.point)));
   });
 
   bindProfileStageFit(container);
   bindAnnotatedViewerControls();
+  // The remembered surface has no images on this blade: move to the same point on a surface that has some.
+  if (points.emptySurfaces.has(STATE.pocSurface || 'PS') && points.emptySurfaces.size < POC_SURFACES.length) {
+    const next = points.find(p => !p.disabled && p.pointIndex === STATE.pocPointIndex) || points.find(p => !p.disabled);
+    STATE.pocSurface = next.surface;
+    STATE.pocPointIndex = next.pointIndex;
+    STATE.pocSelectedDefectId = null;
+  }
   selectAssetPocPoint(STATE.pocSurface, STATE.pocPointIndex, STATE.pocSelectedDefectId);
 }
 

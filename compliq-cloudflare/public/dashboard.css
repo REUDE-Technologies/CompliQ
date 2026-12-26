@@ -3405,6 +3405,21 @@ input[type=range] { width: 90px; accent-color: var(--c-teal); }
 .asset-bp-svg .asset-bp-hotspot.active {
   outline: none;
 }
+.bp-blade.is-empty {
+  fill-opacity: 0.35;
+  stroke-dasharray: 0.6 0.45;
+  stroke-opacity: 0.6;
+}
+.bp-tab.is-empty { stroke: var(--bp-muted); fill-opacity: 0.4; }
+.bp-tab-label.is-empty { fill: var(--bp-muted); }
+.asset-bp-svg .asset-bp-hotspot.is-disabled {
+  fill: var(--bp-dim);
+  fill-opacity: 0.35;
+  stroke: var(--bp-muted);
+  stroke-opacity: 0.5;
+  cursor: not-allowed;
+}
+.asset-bp-svg .asset-bp-hotspot.is-disabled:hover { stroke: var(--bp-muted); }
 .asset-bp-svg .asset-bp-hotspot.has-finding {
   fill: var(--finding, #3b82f6);
   stroke: rgba(255, 255, 255, 0.9);
