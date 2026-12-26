@@ -6,6 +6,7 @@ import { accounts } from "./accounts";
 import { admin } from "./admin";
 import { inspections } from "./inspections";
 import { clients } from "./clients";
+import { sendStoredFile } from "./files";
 
 const app = new Hono<Env>();
 
@@ -61,12 +62,9 @@ app.get("/media/*", async (c) => {
   let key = "";
   try { key = decodeURIComponent(c.req.path.slice("/media/".length)); } catch { /* bad escape */ }
   if (!key || key.split("/").some((part) => part === ".." || part === "")) return c.json({ error: "Not found" }, 404);
-  const obj = await c.env.FILES.get(key);
-  if (!obj) return c.json({ error: "Not found" }, 404);
   const ext = key.split(".").pop()!.toLowerCase();
-  return new Response(obj.body, { headers: {
-    "content-type": obj.httpMetadata?.contentType || TYPES[ext] || "application/octet-stream",
-    "cache-control": "private, max-age=86400", etag: obj.httpEtag } });
+  return (await sendStoredFile(c, key, (obj) => obj.httpMetadata?.contentType || TYPES[ext] || "application/octet-stream"))
+    ?? c.json({ error: "Not found" }, 404);
 });
 
 app.all("*", async (c) => {
@@ -90,5 +88,8 @@ export default {
       env.DB.prepare("DELETE FROM sessions WHERE expires_at < ?").bind(stamp),
       env.DB.prepare("DELETE FROM auth_failures WHERE created_at < ?").bind(dayAgo),
     ]);
+    // Keep the query planner's statistics current so it picks the indexes. Separate from the clean-up above,
+    // so a failure here can never undo or block it.
+    try { await env.DB.exec("PRAGMA optimize"); } catch (e) { console.error("PRAGMA optimize failed:", e instanceof Error ? e.message : e); }
   },
 } satisfies ExportedHandler<Bindings>;
