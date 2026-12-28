@@ -259,28 +259,6 @@
     .btn-danger:hover { background: rgba(220,38,38,0.15); }
     .btn-row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 
-    /* ── Toggle switch ── */
-    .toggle-row {
-      display: flex; justify-content: space-between; align-items: center;
-      padding: 14px 0; border-bottom: 1px solid #E2F0F0;
-    }
-    .toggle-row:last-child { border-bottom: none; }
-    .toggle-label h4 { font-size: 0.9rem; font-weight: 700; color: #003135; }
-    .toggle-label p { font-size: 0.78rem; color: #28666E; margin-top: 2px; }
-    .toggle-switch { position: relative; width: 44px; height: 24px; flex-shrink: 0; }
-    .toggle-switch input { opacity: 0; width: 0; height: 0; }
-    .toggle-slider {
-      position: absolute; inset: 0; background: #CBD5E1; border-radius: 24px;
-      cursor: pointer; transition: background 0.3s;
-    }
-    .toggle-slider::before {
-      content: ''; position: absolute; width: 18px; height: 18px;
-      background: #fff; border-radius: 50%; left: 3px; top: 3px;
-      transition: transform 0.3s; box-shadow: 0 1px 4px rgba(0,0,0,0.2);
-    }
-    .toggle-switch input:checked + .toggle-slider { background: #0FA4AF; }
-    .toggle-switch input:checked + .toggle-slider::before { transform: translateX(20px); }
-
     /* ── Security items ── */
     .security-item {
       display: flex; justify-content: space-between; align-items: center;
@@ -422,10 +400,6 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
         Security
       </button>
-      <button class="acc-nav-item" data-panel="notifications" onclick="switchPanel('notifications',this)">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
-        Notifications
-      </button>
       <button class="acc-nav-item" data-panel="preferences" onclick="switchPanel('preferences',this)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         Preferences
@@ -552,19 +526,6 @@
         <div class="security-item">
           <div class="security-info"><h4>Account Created</h4><p id="acc-created">—</p></div>
         </div>
-      </div>
-
-      <!-- NOTIFICATIONS -->
-      <div class="acc-panel" id="panel-notifications">
-        <div class="acc-panel-title">Notification Preferences</div>
-        <div class="acc-panel-sub">Choose which alerts and updates you want to receive.</div>
-        <div class="toggle-row"><div class="toggle-label"><h4>Critical Defect Alerts</h4><p>Immediate notification when SEV-4 or SEV-5 defects are detected.</p></div><label class="toggle-switch"><input type="checkbox" checked onchange="saveToggle()"><span class="toggle-slider"></span></label></div>
-        <div class="toggle-row"><div class="toggle-label"><h4>Inspection Complete</h4><p>Notify when a full inspection campaign finishes processing.</p></div><label class="toggle-switch"><input type="checkbox" checked onchange="saveToggle()"><span class="toggle-slider"></span></label></div>
-        <div class="toggle-row"><div class="toggle-label"><h4>PDF Report Ready</h4><p>Email notification when your requested PDF report is generated.</p></div><label class="toggle-switch"><input type="checkbox" checked onchange="saveToggle()"><span class="toggle-slider"></span></label></div>
-        <div class="toggle-row"><div class="toggle-label"><h4>Fleet Health Digest</h4><p>Weekly summary of your fleet's health indices and anomaly counts.</p></div><label class="toggle-switch"><input type="checkbox" onchange="saveToggle()"><span class="toggle-slider"></span></label></div>
-        <div class="toggle-row"><div class="toggle-label"><h4>Maintenance Reminders</h4><p>Reminders for scheduled and overdue maintenance dispatch orders.</p></div><label class="toggle-switch"><input type="checkbox" checked onchange="saveToggle()"><span class="toggle-slider"></span></label></div>
-        <div class="toggle-row"><div class="toggle-label"><h4>Platform Updates</h4><p>News about new CompliQ features and platform improvements.</p></div><label class="toggle-switch"><input type="checkbox" onchange="saveToggle()"><span class="toggle-slider"></span></label></div>
-        <div style="margin-top:20px"><button class="btn-save" onclick="showToast('Notification preferences saved','success')">Save Preferences</button></div>
       </div>
 
       <!-- PREFERENCES -->
@@ -886,9 +847,6 @@
       const t = document.getElementById('pref-theme').value;
       localStorage.setItem('site_theme', t);
       showToast(`Theme set to ${t}`, 'success');
-    }
-    function saveToggle() {
-      showToast('Notification preference updated', 'success');
     }
 
     // ── Export data ───────────────────────────────
