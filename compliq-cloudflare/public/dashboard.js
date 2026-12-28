@@ -176,9 +176,10 @@ function checkAuth() {
     if (nameEl) nameEl.textContent = `${user.firstName || 'Operator'} ${user.lastName || ''}`.trim();
     if (roleEl) roleEl.textContent = user.role || 'Fleet Operator';
     
-    // Show admin button if user is administrator
+    // Show admin button only to the global administrator: admin.html and /api/admin let nobody else in
+    // (an organization's own Administrator would be signed out there).
     const adminBtn = document.getElementById('admin-nav-btn');
-    if (user.role === 'Administrator' || user.email === 'admin@reude.tech') {
+    if (user.globalAdmin === true) {
       if (adminBtn) {
         adminBtn.style.display = 'flex';
         adminBtn.onclick = () => window.location.href = 'admin.html';
