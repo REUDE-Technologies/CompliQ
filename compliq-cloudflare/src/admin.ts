@@ -5,6 +5,7 @@ import {
   requireGlobalAdmin, requireSolarAdmin, isGlobalAdmin, isSolarAdmin, EMAIL, checkText,
 } from "./auth";
 import { hashPassword, passwordProblem, temporaryPassword } from "./security";
+import { publishedInspections, trendStatements } from "./inspections";
 
 export const admin = new Hono<Env>();
 admin.use("*", requireUser);
@@ -12,31 +13,33 @@ admin.use("*", requireUser);
 const STATUSES = ["active", "pending", "rejected", "disabled"];
 const PLATFORM_KEY = "reudetechnologies";
 
-async function overview(db: D1Database) {
-  const since = new Date(Date.now() - 30 * 86_400_000).toISOString();
-  const r = await db.prepare(
-    `SELECT (SELECT COUNT(*) FROM users WHERE global_admin = 0) AS totalUsers,
-            (SELECT COUNT(*) FROM users WHERE global_admin = 0 AND status = 'pending') AS pendingUsers,
-            (SELECT COUNT(*) FROM organizations) AS totalOrganizations,
-            (SELECT COUNT(*) FROM users WHERE global_admin = 0 AND last_login_at >= ?) AS activeUsers30d,
-            (SELECT COUNT(*) FROM activity_events WHERE type = 'upload') AS uploads,
-            (SELECT COUNT(*) FROM activity_events WHERE type = 'report') AS reports`).bind(since)
-    .first<{ totalUsers: number; reports: number } & Record<string, number>>();
-  return { ...r!, reportsPerUser: r!.totalUsers ? Number((r!.reports / r!.totalUsers).toFixed(1)) : 0 };
-}
+type OverviewRow = { totalUsers: number; reports: number } & Record<string, number>;
+const overviewStmt = (db: D1Database) => db.prepare(
+  `SELECT (SELECT COUNT(*) FROM users WHERE global_admin = 0) AS totalUsers,
+          (SELECT COUNT(*) FROM users WHERE global_admin = 0 AND status = 'pending') AS pendingUsers,
+          (SELECT COUNT(*) FROM organizations) AS totalOrganizations,
+          (SELECT COUNT(*) FROM users WHERE global_admin = 0 AND last_login_at >= ?) AS activeUsers30d,
+          (SELECT COUNT(*) FROM activity_events WHERE type = 'upload') AS uploads,
+          (SELECT COUNT(*) FROM activity_events WHERE type = 'report') AS reports`)
+  .bind(new Date(Date.now() - 30 * 86_400_000).toISOString());
+const overviewOf = (r: OverviewRow) =>
+  ({ ...r, reportsPerUser: r.totalUsers ? Number((r.reports / r.totalUsers).toFixed(1)) : 0 });
+const usersStmt = (db: D1Database, where = "") => db.prepare(`${USER_SELECT} ${where} ORDER BY o.name, u.email`);
 const allUsers = async (db: D1Database, where = "", ...binds: unknown[]) =>
-  (await db.prepare(`${USER_SELECT} ${where} ORDER BY o.name, u.email`).bind(...binds).all<User>()).results.map(publicUser);
+  (await usersStmt(db, where).bind(...binds).all<User>()).results.map(publicUser);
 
 admin.get("/users", requireGlobalAdmin, async (c) => c.json(await allUsers(c.env.DB)));
-admin.get("/overview", requireGlobalAdmin, async (c) => c.json(await overview(c.env.DB)));
+admin.get("/overview", requireGlobalAdmin, async (c) => c.json(overviewOf((await overviewStmt(c.env.DB).first<OverviewRow>())!)));
 admin.get("/dashboard", requireGlobalAdmin, async (c) => {
   const db = c.env.DB;
-  const [users, orgs, ov] = await Promise.all([
-    allUsers(db),
-    db.prepare("SELECT name, org_key AS orgKey FROM organizations ORDER BY name").all(),
-    overview(db),
+  // One D1 round trip for the three reads.
+  const [users, orgs, ov] = await db.batch([
+    usersStmt(db),
+    db.prepare("SELECT name, org_key AS orgKey FROM organizations ORDER BY name"),
+    overviewStmt(db),
   ]);
-  return c.json({ users, organizations: orgs.results, overview: { ...ov, totalOrganizations: orgs.results.length } });
+  return c.json({ users: (users.results as User[]).map(publicUser), organizations: orgs.results,
+    overview: { ...overviewOf(ov.results[0] as OverviewRow), totalOrganizations: orgs.results.length } });
 });
 
 // ---------- user sync (the admin pages send their user list here) ----------
@@ -358,15 +361,17 @@ admin.patch("/turbines/:id", requireGlobalAdmin, async (c) => {
 
 // ---------- inspection date (admin console, Fleet tab) ----------
 // Fixes the date of an inspection of another organization. The latest published date is the "last inspection" on the
-// dashboard and the report, so a change can make a different inspection the latest. Trend labels (new / stable /
-// worsening) were worked out when the inspection was published and are not recalculated.
+// dashboard and the report, so a change can make a different inspection the latest. The trend labels (new / stable /
+// worsening) of the turbine's published inspections are worked out again in the same transaction, because the order
+// of its inspections may have changed.
 admin.patch("/inspections/:id", requireGlobalAdmin, async (c) => {
   const db = c.env.DB;
   const insp = await db.prepare(
-    `SELECT i.id, i.org_id, i.inspection_date, i.status, t.code, o.name AS org_name, o.is_platform
+    `SELECT i.id, i.org_id, i.turbine_id, i.inspection_date, i.status, t.code, o.name AS org_name, o.is_platform
        FROM inspections i JOIN turbines t ON t.id = i.turbine_id JOIN organizations o ON o.id = i.org_id
       WHERE i.id = ?`).bind(c.req.param("id"))
-    .first<{ id: string; org_id: string; inspection_date: string; status: string; code: string; org_name: string; is_platform: number }>();
+    .first<{ id: string; org_id: string; turbine_id: string; inspection_date: string; status: string; code: string;
+      org_name: string; is_platform: number }>();
   // Drafts are the Inspection Studio's until they are published; only published inspections are edited here.
   if (!insp || insp.status !== "published") fail(404, "Inspection not found.");
   if (insp!.is_platform) fail(403, `Inspections of ${insp!.org_name} are not edited here.`);
@@ -379,10 +384,17 @@ admin.patch("/inspections/:id", requireGlobalAdmin, async (c) => {
   if (date < "2000-01-01") fail(400, "The inspection date must be in 2000 or later.");
   const before = String(insp!.inspection_date).slice(0, 10);
   if (date === before) return c.json({ inspection: { id: insp!.id, inspection_date: insp!.inspection_date } });
+  // Only the day changes: a stored time and offset (Inspection Studio dates are ISO timestamps) are kept, so the
+  // turbine's dates stay in one format and still sort correctly as text.
+  const stored = String(insp!.inspection_date);
+  const value = date + (/^\d{4}-\d{2}-\d{2}[T ]/.test(stored) ? stored.slice(10) : "");
+  const published = (await publishedInspections(db, insp!.turbine_id))
+    .map((r) => (r.id === insp!.id ? { ...r, inspection_date: value } : r));
   await db.batch([
-    db.prepare("UPDATE inspections SET inspection_date = ? WHERE id = ?").bind(date, insp!.id),
+    db.prepare("UPDATE inspections SET inspection_date = ? WHERE id = ?").bind(value, insp!.id),
+    ...trendStatements(db, published),
     db.prepare("INSERT INTO activity_events (org_id, user_id, type, detail_json) VALUES (?, ?, 'inspection_edited', ?)")
       .bind(insp!.org_id, c.get("user").id, JSON.stringify({ inspection_id: insp!.id, turbine: insp!.code, from: before, to: date })),
   ]);
-  return c.json({ inspection: { id: insp!.id, inspection_date: date } });
+  return c.json({ inspection: { id: insp!.id, inspection_date: value } });
 });

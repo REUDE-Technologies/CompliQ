@@ -175,6 +175,8 @@ accounts.use("/data/*", requireUser);
 
 accounts.get("/auth/me", (c) => c.json({ user: publicUser(c.get("user")) }));
 
+const ACTIVITY_LIMIT = 30;
+const ACTIVITY_WINDOW_MIN = 10;
 accounts.post("/activity", async (c) => {
   const u = c.get("user");
   const b = await readJson(c);
@@ -187,8 +189,17 @@ accounts.post("/activity", async (c) => {
     details.fileSize = Math.max(0, Math.min(Number(b.fileSize) || 0, 100 * 1024 * 1024));
     details.assetId = str(b.assetId, 100);
   }
-  await c.env.DB.prepare("INSERT INTO activity_events (org_id, user_id, sector, type, detail_json) VALUES (?, ?, ?, ?, ?)")
-    .bind(u.org_id, u.id, u.sector, type, JSON.stringify(details)).run();
+  // activity_events is never pruned (it holds login history), so what one user can add is capped instead:
+  // at most ACTIVITY_LIMIT upload/report events per user in ACTIVITY_WINDOW_MIN minutes. One statement: the count
+  // reads only the last minutes of these two types (idx_activity_type_time; +user_id keeps that index in use).
+  const since = new Date(Date.now() - ACTIVITY_WINDOW_MIN * 60_000).toISOString();
+  const r = await c.env.DB.prepare(
+    `INSERT INTO activity_events (org_id, user_id, sector, type, detail_json)
+     SELECT ?1, ?2, ?3, ?4, ?5
+      WHERE (SELECT COUNT(*) FROM activity_events
+              WHERE type IN ('upload', 'report') AND created_at > ?6 AND +user_id = ?2) < ${ACTIVITY_LIMIT}`)
+    .bind(u.org_id, u.id, u.sector, type, JSON.stringify(details), since).run();
+  if (!r.meta.changes) fail(429, "Too many activity events. Please try again in a few minutes.");
   return c.json({ success: true }, 201);
 });
 
