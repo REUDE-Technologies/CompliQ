@@ -221,155 +221,6 @@ inspections.get("/points/:id/image", async (c) => {
   return (await sendStoredFile(c, u.point_image_key, () => "image/webp")) ?? c.json({ error: "Image missing" }, 404);
 });
 
-// ---------- upload: create -> images -> complete ----------
-const SIDES = ["SS", "LE", "PS", "TE"] as const;
-const ZONE = (p: number) => (p <= 7 ? "root" : p <= 14 ? "mid" : "tip");
-type Det = { detection_id: string; class: string; confidence: number;
-  bbox: { x_min: number; y_min: number; x_max: number; y_max: number };
-  length_mm: number | null; width_mm: number | null; severity_suggested: number; severity_reason?: string };
-type Pt = { position_code: string; blade: number; side: string; point: number; zone: string; distance_m: number | null;
-  frame_timestamp_ms: number | null; status: string; reason: string | null; image: string | null;
-  image_width: number | null; image_height: number | null; mm_per_px: number | null; detections: Det[] };
-type Manifest = { schema_version: string; inspection_id: string; turbine_code: string; inspection_date: string;
-  model_name: string; model_version: string; status: string; expected_point_count: number; image_count: number;
-  detection_count: number; source_video?: string; files: { path: string; bytes: number; sha256: string }[] };
-
-function validatePackage(m: Manifest, points: Pt[], classes: Map<string, [number, number]>) {
-  const errors: string[] = [];
-  const files = new Map(m.files.map((f) => [f.path, f]));
-  if (points.length !== 240) errors.push(`expected 240 points, got ${points.length}`);
-  const seen = new Set<string>();
-  const detIds = new Set<string>();
-  let images = 0, dets = 0, missing = 0;
-  for (const p of points) {
-    const code = `B${p.blade}-${p.side}-${String(p.point).padStart(2, "0")}`;
-    if (p.position_code !== code) errors.push(`${p.position_code}: does not match blade/side/point`);
-    if (seen.has(code)) errors.push(`${code}: duplicate`);
-    seen.add(code);
-    if (![1, 2, 3].includes(p.blade) || !SIDES.includes(p.side as (typeof SIDES)[number]) || p.point < 1 || p.point > 20)
-      errors.push(`${code}: blade/side/point out of range`);
-    if (p.zone !== ZONE(p.point)) errors.push(`${code}: zone should be ${ZONE(p.point)}`);
-    if (p.status === "inspected") {
-      images++;
-      if (!p.image || !files.has(p.image) || !p.image.endsWith(".webp")) errors.push(`${code}: image missing from manifest`);
-      if (!p.image_width || !p.image_height) errors.push(`${code}: image size missing`);
-    } else if (p.status === "failed" || p.status === "unavailable") {
-      missing++;
-      if (!p.reason) errors.push(`${code}: ${p.status} needs a reason`);
-      if (p.image || p.detections.length) errors.push(`${code}: ${p.status} point cannot have an image or detections`);
-    } else errors.push(`${code}: unknown status ${p.status}`);
-    for (const d of p.detections) {
-      dets++;
-      if (!d.detection_id || detIds.has(d.detection_id)) errors.push(`${code}: detection_id missing or repeated`);
-      detIds.add(d.detection_id);
-      const range = classes.get(d.class);
-      const b = d.bbox;
-      if (!range) errors.push(`${code}: unknown class ${d.class}`);
-      else if (!(d.severity_suggested >= range[0] && d.severity_suggested <= range[1]))
-        errors.push(`${code}: CAT ${d.severity_suggested} outside ${d.class} range ${range[0]}-${range[1]}`);
-      if (!(d.confidence >= 0 && d.confidence <= 1)) errors.push(`${code}: confidence must be 0-1`);
-      if (!(b && b.x_min >= 0 && b.y_min >= 0 && b.x_max <= 1 && b.y_max <= 1 && b.x_min < b.x_max && b.y_min < b.y_max))
-        errors.push(`${code}: invalid bbox`);
-    }
-  }
-  if (m.image_count !== images) errors.push(`manifest image_count ${m.image_count} but ${images} inspected points`);
-  if (m.detection_count !== dets) errors.push(`manifest detection_count ${m.detection_count} but ${dets} detections`);
-  if ((missing > 0) !== (m.status === "partial")) errors.push("status must be partial exactly when points are failed/unavailable");
-  return errors;
-}
-
-inspections.post("/inspections", async (c) => {
-  const u = c.get("user");
-  if (!canReview(u)) return c.json({ error: "Not allowed" }, 403);
-  const { manifest: m, points, org_id } =
-    await readJson<{ manifest: Manifest; points: { points: Pt[] }; org_id?: string }>(c, 5 * 1024 * 1024);
-  // Shape checks first, so a malformed package gets a clear 422 instead of a server error.
-  if (!m || typeof m !== "object" || !Array.isArray(m.files) || !points || !Array.isArray(points.points) ||
-      points.points.some((p) => !p || typeof p !== "object" || !Array.isArray(p.detections)))
-    return c.json({ errors: ["body must be { manifest, points: { points: [...] } } with a detections array on every point"] }, 422);
-  if (!/^[0-9A-HJKMNP-TV-Z]{26}$/.test(String(m.inspection_id)))
-    return c.json({ errors: ["manifest.inspection_id must be a ULID (26 characters)"] }, 422);
-  if (Number.isNaN(Date.parse(String(m.inspection_date))))
-    return c.json({ errors: ["manifest.inspection_date must be an ISO date"] }, 422);
-  const orgId = isGlobalAdmin(u) && org_id ? String(org_id) : u.org_id;
-  const db = c.env.DB;
-
-  const existing = await db.prepare("SELECT id, org_id, status FROM inspections WHERE id = ?").bind(m.inspection_id).first<InspectionRow>();
-  if (existing) {                                     // same package again: never duplicate, report what is left
-    if (existing.org_id !== orgId) return c.json({ error: "inspection_id already used" }, 409);
-    const { results } = await db.prepare(
-      "SELECT position_code FROM inspection_points WHERE inspection_id = ? AND status = 'inspected' AND image_uploaded = 0")
-      .bind(m.inspection_id).all<{ position_code: string }>();
-    return c.json({ inspection_id: existing.id, status: existing.status, missing_images: results.map((r) => r.position_code) });
-  }
-
-  const turbine = await db.prepare("SELECT id FROM turbines WHERE org_id = ? AND code = ?")
-    .bind(orgId, m.turbine_code).first<{ id: string }>();
-  if (!turbine) return c.json({ errors: [`turbine ${m.turbine_code} not found in your organization`] }, 422);
-  const { results: cls } = await db.prepare("SELECT code, cat_min, cat_max FROM defect_classes")
-    .all<{ code: string; cat_min: number; cat_max: number }>();
-  const errors = validatePackage(m, points.points, new Map(cls.map((r) => [r.code, [r.cat_min, r.cat_max]])));
-  if (errors.length) return c.json({ errors }, 422);
-
-  const sha = new Map(m.files.map((f) => [f.path, f.sha256]));
-  const key = (code: string) => `org/${orgId}/insp/${m.inspection_id}/${code}.webp`;
-  const stmts: D1PreparedStatement[] = [
-    db.prepare(`INSERT INTO inspections (id, org_id, turbine_id, inspection_date, package_status, schema_version,
-                  model_name, model_version, source_video, expected_points, image_count, detection_count, uploaded_by)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .bind(m.inspection_id, orgId, turbine.id, m.inspection_date, m.status, m.schema_version, m.model_name,
-        m.model_version, m.source_video ?? null, m.expected_point_count, m.image_count, m.detection_count, u.id),
-  ];
-  for (const p of points.points) {
-    const sev = p.detections.length ? Math.max(...p.detections.map((d) => d.severity_suggested)) : null;
-    stmts.push(db.prepare(
-      `INSERT INTO inspection_points (inspection_id, position_code, blade, side, point, zone, distance_m, frame_timestamp_ms,
-         status, reason, image_key, image_sha256, image_width, image_height, mm_per_px, detection_count, max_severity)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .bind(m.inspection_id, p.position_code, p.blade, p.side, p.point, p.zone, p.distance_m, p.frame_timestamp_ms,
-        p.status, p.reason, p.image ? key(p.position_code) : null, p.image ? sha.get(p.image) ?? null : null,
-        p.image_width, p.image_height, p.mm_per_px, p.detections.length, sev));
-    for (const d of p.detections) {
-      stmts.push(db.prepare(
-        `INSERT INTO detections (id, point_id, inspection_id, class, confidence, x_min, y_min, x_max, y_max,
-           length_mm, width_mm, severity_suggested, severity_reason)
-         SELECT ?, id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM inspection_points WHERE inspection_id = ? AND position_code = ?`)
-        .bind(d.detection_id, m.inspection_id, d.class, d.confidence, d.bbox.x_min, d.bbox.y_min, d.bbox.x_max,
-          d.bbox.y_max, d.length_mm, d.width_mm, d.severity_suggested, d.severity_reason ?? null,
-          m.inspection_id, p.position_code));
-    }
-  }
-  stmts.push(db.prepare("INSERT INTO activity_events (org_id, user_id, type, detail_json) VALUES (?, ?, 'upload_started', ?)")
-    .bind(orgId, u.id, JSON.stringify({ inspection_id: m.inspection_id, turbine: m.turbine_code })));
-  try {
-    await db.batch(stmts);                              // one round trip; D1 runs a batch as one transaction
-  } catch (e) {
-    if (String(e).includes("detections.id"))
-      return c.json({ errors: ["a detection_id in this package is already used by another inspection; generate new ULIDs"] }, 422);
-    throw e;
-  }
-  const missing = points.points.filter((p) => p.status === "inspected").map((p) => p.position_code);
-  return c.json({ inspection_id: m.inspection_id, status: "uploading", missing_images: missing }, 201);
-});
-
-inspections.put("/inspections/:id/images/:code", async (c) => {
-  const u = c.get("user");
-  if (!canReview(u)) return c.json({ error: "Not allowed" }, 403);
-  const insp = await ownedInspection(c.env.DB, u, c.req.param("id"));
-  if (!insp || insp.status !== "uploading") return c.json({ error: "Inspection is not accepting images" }, 409);
-  const p = await c.env.DB.prepare(
-    "SELECT id, image_key, image_sha256 FROM inspection_points WHERE inspection_id = ? AND position_code = ?")
-    .bind(insp.id, c.req.param("code")).first<{ id: number; image_key: string | null; image_sha256: string }>();
-  if (!p?.image_key) return c.json({ error: "This point has no image" }, 404);
-  const body = await readBodyCapped(c.req.raw, 2_000_000);   // stops reading at the cap, even without Content-Length
-  if (body === null) return c.json({ error: "Image over 2 MB; re-export at 1,600 px" }, 413);
-  const hash = await sha256(body);
-  if (hash !== p.image_sha256) return c.json({ error: "Checksum does not match manifest" }, 400);
-  await c.env.FILES.put(p.image_key, body, { httpMetadata: { contentType: "image/webp" }, sha256: hash });
-  await c.env.DB.prepare("UPDATE inspection_points SET image_uploaded = 1 WHERE id = ?").bind(p.id).run();
-  return c.json({ ok: true });
-});
-
 // ---------- trend (new / stable / worsening) ----------
 // Same rule as TREND_SQL in compliq_studio/compliq_studio/cloud.py: change both in one PR. Each finding of inspection ?2
 // is compared with the same class at the same position code in inspection ?1, the turbine's previous published
@@ -404,8 +255,8 @@ const textOrder = (a: string | null, b: string | null) => (a === b ? 0 : a == nu
  * Trend statements for every published inspection of one turbine (`rows`, with any change being saved already
  * applied). Each inspection is compared with its previous one: the latest, in the shared order
  * (inspection_date, published_at, id), of those with an earlier inspection date. No previous inspection: all 'new'.
- * Run after a publish or an inspection date change, so a back-filled or re-dated inspection never leaves the later
- * ones with stale labels.
+ * Run after an inspection date change (the Inspection Studio does the same after a publish or a delete), so a
+ * re-dated inspection never leaves the later ones with stale labels.
  */
 export function trendStatements(db: D1Database, rows: TrendInspection[]) {
   const sorted = [...rows].sort((a, b) => textOrder(a.inspection_date, b.inspection_date)
@@ -419,29 +270,6 @@ export function trendStatements(db: D1Database, rows: TrendInspection[]) {
       : db.prepare("UPDATE detections SET trend = 'new' WHERE inspection_id = ?").bind(row.id);
   });
 }
-
-inspections.post("/inspections/:id/complete", async (c) => {
-  const u = c.get("user");
-  if (!canReview(u)) return c.json({ error: "Not allowed" }, 403);
-  const insp = await ownedInspection(c.env.DB, u, c.req.param("id"));
-  if (!insp) return c.json({ error: "Not found" }, 404);
-  if (insp.status === "published") return c.json({ status: "published" });
-  const { results } = await c.env.DB.prepare(
-    "SELECT position_code FROM inspection_points WHERE inspection_id = ? AND status = 'inspected' AND image_uploaded = 0")
-    .bind(insp.id).all<{ position_code: string }>();
-  if (results.length) return c.json({ error: "Images missing", missing_images: results.map((r) => r.position_code) }, 409);
-  // Trend labels of this inspection and of the turbine's other published ones (one may now sit between two others),
-  // in the same transaction as the publish.
-  const publishedAt = now();
-  const others = (await publishedInspections(c.env.DB, insp.turbine_id)).filter((r) => r.id !== insp.id);
-  await c.env.DB.batch([
-    ...trendStatements(c.env.DB, [...others, { id: insp.id, inspection_date: insp.inspection_date, published_at: publishedAt }]),
-    c.env.DB.prepare("UPDATE inspections SET status = 'published', published_at = ? WHERE id = ?").bind(publishedAt, insp.id),
-    c.env.DB.prepare("INSERT INTO activity_events (org_id, user_id, type, detail_json) VALUES (?, ?, 'inspection_published', ?)")
-      .bind(insp.org_id, u.id, JSON.stringify({ inspection_id: insp.id })),
-  ]);
-  return c.json({ status: "published" });
-});
 
 // ---------- review ----------
 inspections.patch("/detections/:id", async (c) => {

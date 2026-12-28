@@ -166,13 +166,6 @@ from the studio folder, set Settings → Advanced to `http://127.0.0.1:8789/clie
 with token `test-token`, key `test-key` / `test-secret`, and publish. The images land in `local_r2/`; copy them into
 local R2 with `node scripts/load-local-r2.mjs <studio folder>/local_r2`, stop the stand-in, then `npm run dev` again.
 
-The older route still works too: `tools/sample-package/` is a test package (239 images, 15 detections) for turbine
-`WTG-001`, sent with `tools/upload_package.py` through the Worker's `/api/inspections` routes. Create the turbine first:
-
-```sh
-npx wrangler d1 execute compliq-db --local --command "INSERT INTO turbines (id, org_id, code, site, manufacturer, model, blade_length_m) SELECT 't-01', id, 'WTG-001', 'Tamil Nadu - Kayathar', 'Gamesa', 'G97', 48.5 FROM organizations WHERE org_key = 'yourorg'; INSERT INTO blades VALUES ('t-01',1,'5297'),('t-01',2,'5298'),('t-01',3,'5301');"
-```
-
 ## Behaviour your team will notice
 
 - **Temporary passwords** (new organization operators, resets, migrated default passwords) must be changed at first sign-in; the site sends them to the account page.
