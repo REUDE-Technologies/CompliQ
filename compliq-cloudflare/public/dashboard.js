@@ -680,12 +680,30 @@ function orgImageFallback(img, failedUrl, onFail) {
   return true;
 }
 
+/** GET /api/analytics/anomalies and the class labels, together. */
+function requestOrgAnalytics() {
+  return Promise.all([window.CompliQApi.request(`/analytics/anomalies${orgViewQuery()}`), orgClassLabels()]);
+}
+
+/**
+ * Page load: start the requests loadOrgDB waits for one after another (turbine list, analytics findings) now, in
+ * parallel with its fleet store request. mergeIntoFleet and loadOrgAnalytics use these answers.
+ */
+function prefetchOrgLoad() {
+  if (!window.CompliQApi?.hasSession()) return;
+  window.CompliQInspections?.prefetchTurbines?.(ORG_VIEW.other && !ORG_VIEW.all ? { orgId: ORG_VIEW.current.id } : null, ORG_VIEW.all);
+  ORG_INSP.analyticsJob = requestOrgAnalytics();
+  ORG_INSP.analyticsJob.catch(() => {});   // handled in loadOrgAnalytics
+}
+
 /** Latest published findings per turbine (GET /api/analytics/anomalies) for the Analytics charts. */
 async function loadOrgAnalytics(db) {
+  const early = ORG_INSP.analyticsJob;
+  ORG_INSP.analyticsJob = null;
   ORG_INSP.analytics = [];
   if (!db.turbines.length || !window.CompliQApi?.hasSession()) return;
   try {
-    const [res, labels] = await Promise.all([window.CompliQApi.request(`/analytics/anomalies${orgViewQuery()}`), orgClassLabels()]);
+    const [res, labels] = await (early || requestOrgAnalytics());
     ORG_INSP.analytics = (res.defects || []).map(d => {
       const turbine = db.turbines.find(t => t.dbId === d.turbineId)
         || (!ORG_VIEW.all && db.turbines.find(t => String(t.assetId || '').toUpperCase() === String(d.assetCode || '').toUpperCase()));
@@ -8042,6 +8060,7 @@ async function initApp() {
     STATE.db = loadDB();
   } else {
     // Render nothing until this org's own fleet has arrived, so the demo fleet can never flash up.
+    prefetchOrgLoad();
     STATE.db = await loadOrgDB();
     if (!STATE.db) return;   // redirected to sign in
     NOTIFICATIONS = [];
@@ -8059,7 +8078,10 @@ async function initApp() {
   renderAssetList();
   renderNotifications();
   loadBladePocAnnotations();
-  loadStationBoxes();
+  // Other orgs: Analytics (the landing tab) needs no turbine's inspection. The Asset and Report screens load their
+  // turbine's inspection when they open (whenOrgTurbineActive); a shared report link needs it straight away.
+  const orgFindingsNow = isPlatformOrg() || (location.hash || '').replace(/^#/, '').startsWith('report');
+  if (orgFindingsNow) loadStationBoxes();
   initDefectPopup();
   initSidebarCollapse();
   initProfileMenu();
@@ -8071,7 +8093,7 @@ async function initApp() {
   activateTab('analytics');
 
   // Start MQTT simulation
-  loadBladeFindings().then(() => {
+  (orgFindingsNow ? loadBladeFindings() : Promise.resolve()).then(() => {
     if (!STATE.db.turbines.length) return;   // empty org: the Report tab stays closed until a turbine exists
     initReportPicker();
     applyShareHash();

@@ -393,12 +393,29 @@
    * fleet list (in memory; they are saved with the fleet the next time someone saves it), and bring the last
    * inspection date and finding count of matching turbines up to date.
    */
+  // Page load: the dashboard asks for the turbine list early (prefetchTurbines), in parallel with its other requests,
+  // and mergeIntoFleet below uses that answer instead of asking again. all = true ('All organizations', global admin):
+  // one request without org_id for every organization; each organization takes its own turbines from it.
+  let early = null;   // { route, all, job }
+  const turbinesRoute = (scope) => (scope?.orgId ? `/turbines?org_id=${encodeURIComponent(scope.orgId)}` : '/turbines');
+  function prefetchTurbines(scope = null, all = false) {
+    if (!window.CompliQApi?.hasSession()) return;
+    const route = all ? '/turbines' : turbinesRoute(scope);
+    early = { route, all, job: api(route) };
+    early.job.catch(() => {});   // a failure is handled where the answer is used
+  }
+  function turbinesFor(scope) {
+    const route = turbinesRoute(scope);
+    if (early?.all && scope?.orgId) return early.job;
+    if (early && !early.all && early.route === route) { const { job } = early; early = null; return job; }
+    return api(route);
+  }
+
   async function mergeIntoFleet(db, scope = null) {
     if (!db || !Array.isArray(db.turbines) || !window.CompliQApi?.hasSession()) return 0;
     let turbines = [];
     // scope = { orgId, orgName }: the global admin viewing another organization on the dashboard.
-    const route = scope?.orgId ? `/turbines?org_id=${encodeURIComponent(scope.orgId)}` : '/turbines';
-    try { turbines = (await api(route)).turbines || []; } catch (_) { return 0; }
+    try { turbines = (await turbinesFor(scope)).turbines || []; } catch (_) { return 0; }
     const u = user() || {};
     const mine = scope?.orgId
       ? turbines.filter((t) => String(t.org_id) === String(scope.orgId))
@@ -448,5 +465,5 @@
     return added;
   }
 
-  window.CompliQInspections = { open, mergeIntoFleet, turbineHealth };
+  window.CompliQInspections = { open, mergeIntoFleet, prefetchTurbines, turbineHealth };
 })();
