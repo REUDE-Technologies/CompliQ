@@ -219,3 +219,65 @@ def test_leftovers_lists_and_removes_folders_without_an_inspection(cfg, sample_d
     assert cloud.remove_leftovers("org-acme", "01ORPHAN", "SK", force=True)["images_deleted"] == 2
     assert cloud.leftovers("org-acme") == []
     assert q(db, "SELECT COUNT(*) FROM activity_events WHERE type = 'leftover_photos_removed'") == [(1,)]
+
+
+def test_discard_hides_the_draft_first_so_a_publish_meanwhile_cannot_be_wiped(cfg, sample_dir, fake_cloud):
+    """Discard flips the draft to 'failed' before it deletes a photo: a publish after that is refused (nothing is
+    published with photos missing), a stopped discard still shows as an unfinished upload and can be repeated, and
+    a published inspection is never deleted by a discard."""
+    cs, _, db = fake_cloud
+    cloud = Cloud(cs)
+    res = ingest_inspection(req(sample_dir), cfg, cloud)
+    iid, ws = res["inspection_id"], Workspace(cfg.output_dir, res["workspace"])
+    run_inspection(demo_request(sample_dir), cfg)
+    bulk_approve(ws, "SK", only_clean=False)
+    approve_package(ws, cfg, "SK")
+    stop, seen = threading.Event(), []
+
+    def progress(e):
+        if e.get("phase") == "deleting" or e.get("done"):
+            seen.append(q(db, "SELECT status FROM inspections WHERE id = ?", iid))
+            if len(seen) == 20:
+                stop.set()
+
+    with pytest.raises(CloudError, match="Stopped after deleting"):
+        cloud.discard_draft(iid, "SK", org_id="org-acme", progress=progress, cancel=stop)
+    assert seen and all(s == [("failed",)] for s in seen)          # hidden before the first photo went
+    # the half-discarded draft is still listed as an unfinished upload, so Discard can be repeated from there
+    [hist] = cloud.turbine_history("org-acme", "WTG-001")
+    assert hist["id"] == iid and hist["status"] == "uploading"
+    [t] = [t for t in cloud.turbines("org-acme") if t["code"] == "WTG-001"]
+    assert [d["id"] for d in t["drafts"]] == [iid]
+    # publishing it now is refused and changes nothing
+    with pytest.raises(CloudError, match="discarded"):
+        cloud.upload(ws.package_dir, "org-acme", TURBINE, "SK", None)
+    assert q(db, "SELECT status FROM inspections WHERE id = ?", iid) == [("failed",)]
+    with pytest.raises(CloudError, match="discarded"):
+        ingest_inspection(req(sample_dir), cfg, cloud)
+    # repeating the discard finishes it
+    out = cloud.discard_draft(iid, "SK", org_id="org-acme")
+    assert out["discarded"] and out["deleted"]
+    assert q(db, "SELECT COUNT(*) FROM inspections") == [(0,)]
+    assert cloud.r2.list_keys(f"org/org-acme/insp/{iid}/") == []
+
+
+def test_a_publish_that_lands_first_is_never_deleted_by_a_discard(cfg, sample_dir, fake_cloud):
+    cs, _, db = fake_cloud
+    cloud = Cloud(cs)
+    res = ingest_inspection(req(sample_dir), cfg, cloud)
+    iid, ws = res["inspection_id"], Workspace(cfg.output_dir, res["workspace"])
+    run_inspection(demo_request(sample_dir), cfg)
+    bulk_approve(ws, "SK", only_clean=False)
+    approve_package(ws, cfg, "SK")
+    # another laptop publishes the draft just before this one's discard gets to flip it
+    assert Cloud(cs).upload(ws.package_dir, "org-acme", TURBINE, "SK", None)["status"] == "published"
+    with pytest.raises(CloudError, match="published"):
+        cloud.delete(iid, "SK", draft_only=True)
+    assert q(db, "SELECT status FROM inspections WHERE id = ?", iid) == [("published",)]
+    assert len(cloud.r2.list_keys(f"org/org-acme/insp/{iid}/")) == 258
+    # unpublish hides it with one UPDATE before any photo is deleted
+    statuses = []
+    cloud.delete(iid, "SK", progress=lambda e: statuses.append(
+        q(db, "SELECT status FROM inspections WHERE id = ?", iid)) if e.get("done") else None)
+    assert statuses and all(s in ([("failed",)], []) for s in statuses)
+    assert q(db, "SELECT COUNT(*) FROM inspections") == [(0,)]

@@ -6,7 +6,8 @@
 The tool writes exactly what the dashboard's Worker reads: one inspection row, its points, its detections and
 one WebP per inspected point at org/{org_id}/insp/{inspection_id}/{code}.webp. It never touches the
 dashboard's own saved data; the dashboard merges turbines added here into its fleet when it loads.
-Needs migration 0002_inspection_tool.sql on the database. Migration 0003_analysis_status.sql adds
+Needs migration 0002_inspection_tool.sql on the database. Migration 0005_analysis_status.sql (called
+0003_analysis_status.sql in older copies of the docs; the Studio checks the column, not the file name) adds
 inspection_points.analysis_status, which an inspection needs when some photos were not run through the model
 (selective inference); without it such an inspection is refused, and fully analysed ones publish as before.
 
@@ -39,9 +40,14 @@ DELETE_PARALLEL = 16                 # photos deleted from R2 at once
 LEFTOVER_MIN_AGE_H = 1               # a photo folder changed more recently may be an upload still running
 SECRET_FIELDS = ("api_token", "r2_secret_access_key")
 ANALYSIS_STATUSES = ("analysed", "not_analysed", "failed", "unavailable")
-NEED_0003 = ("The CompliQ database does not have migration 0003_analysis_status.sql yet, so it cannot show photos "
-             "as 'Not analysed'. Ask the dashboard owner to apply it (docs/CLOUDFLARE_CHANGES.md), or select every "
-             "photo and run the model on all of them.")
+NEED_0003 = ("The CompliQ database does not have migration 0005_analysis_status.sql (formerly "
+             "0003_analysis_status.sql) yet, so it cannot show photos as 'Not analysed'. Ask the dashboard owner "
+             "to apply it together with the dashboard change (docs/CLOUDFLARE_CHANGES.md), or select every photo "
+             "and run the model on all of them.")
+# A discard (or a delete) first hides the inspection by setting its status to 'failed', then removes its photos
+# and rows. A row in that state is never published again; the discard has to finish first.
+DISCARDING = ("This upload was discarded or deleted in CompliQ (perhaps on another laptop), or a discard stopped "
+              "half-way. Discard it again to finish, then upload again.")
 
 
 def analysis_status_of(rec: dict) -> str:
@@ -444,7 +450,7 @@ class Cloud:
         self._has_analysis: bool | None = None
 
     def has_analysis_status(self) -> bool:
-        """Whether migration 0003 (inspection_points.analysis_status) is on the database."""
+        """Whether migration 0005 (formerly 0003; inspection_points.analysis_status) is on the database."""
         if self._has_analysis is None:
             try:
                 self.d1.query("SELECT analysis_status FROM inspection_points LIMIT 0")
@@ -472,8 +478,9 @@ class Cloud:
                             "folder run: npm run db:migrate:remote")
         self.r2.check()
         warnings = [] if problems or self.has_analysis_status() else [
-            "Migration 0003_analysis_status.sql is not on the database yet: inspections where only some photos "
-            "went through the model can't be published until it is (see docs/CLOUDFLARE_CHANGES.md)."]
+            "Migration 0005_analysis_status.sql (formerly 0003_analysis_status.sql) is not on the database yet: "
+            "inspections where only some photos went through the model can't be published until it is (see "
+            "docs/CLOUDFLARE_CHANGES.md)."]
         return {"ok": not problems, "organizations": orgs[0]["n"] if orgs else 0, "problems": problems,
                 "warnings": warnings, "bucket": self.s.r2_bucket}
 
@@ -589,7 +596,8 @@ class Cloud:
                       {not_analysed} AS current_not_analysed,
                       (SELECT json_group_array(json_object('id', i.id, 'inspection_date', i.inspection_date,
                                 'created_at', i.created_at, 'image_count', i.image_count, 'by', {UPLOADED_BY_SQL}))
-                         FROM inspections i WHERE i.turbine_id = t.id AND i.status = 'uploading') AS drafts
+                         FROM inspections i WHERE i.turbine_id = t.id AND i.status IN ('uploading', 'failed'))
+                         AS drafts
                  FROM turbines t LEFT JOIN inspections cur ON cur.id = ({CURRENT_SQL})
                 WHERE t.org_id = ? ORDER BY t.code""", [org_id])
         out: dict[str, dict] = {}
@@ -639,14 +647,15 @@ class Cloud:
         not_analysed = ("(SELECT COUNT(*) FROM inspection_points p WHERE p.inspection_id = i.id "
                         "AND p.analysis_status = 'not_analysed')" if self.has_analysis_status() else "0")
         rows = self.d1.query(
-            f"""SELECT i.id, i.inspection_date, i.status, i.image_count, i.created_at, i.published_at, i.approved_by,
+            f"""SELECT i.id, i.inspection_date, CASE WHEN i.status = 'failed' THEN 'uploading' ELSE i.status END
+                       AS status, i.image_count, i.created_at, i.published_at, i.approved_by,
                        (SELECT COUNT(*) FROM detections d WHERE d.inspection_id = i.id
                           AND d.review_status != 'rejected') AS findings,
                        {CATS_SQL.format(insp="i.id")} AS cats,
                        {not_analysed} AS not_analysed,
                        {UPLOADED_BY_SQL} AS uploaded_by
                   FROM inspections i JOIN turbines t ON t.id = i.turbine_id
-                 WHERE t.org_id = ? AND t.code = ? AND i.status IN ('uploading', 'published')
+                 WHERE t.org_id = ? AND t.code = ? AND i.status IN ('uploading', 'failed', 'published')
                  ORDER BY COALESCE(i.published_at, i.created_at) DESC, i.inspection_date DESC, i.id DESC
                  LIMIT ?""", [org_id, code, int(limit)])
         out, seen_current = [], False
@@ -766,6 +775,8 @@ class Cloud:
             return {"status": "published", "inspection_id": iid, "already_published": True,
                     "org_id": org_id, "turbine_code": manifest["turbine_code"], "images_sent": 0,
                     "images_already_there": manifest["image_count"]}
+        if existing and existing[0]["status"] == "failed":
+            raise CloudError(DISCARDING)
         emit({"phase": "turbine", "message": f"Checking turbine {turbine['code']}"})
         turbine_id = self.ensure_turbine(org_id, turbine, approved_by)
         # A row that is not published yet is either a draft from the upload-first flow or an earlier attempt that
@@ -814,12 +825,17 @@ class Cloud:
                 approved_by, approved_at, f"inspection-studio {__version__}"]
         stmts: list[tuple[str, list[Any]]]
         if draft:
-            stmts = [(
+            # only a draft that is still a draft: a publish or a discard on another laptop may have happened while
+            # the images were going up
+            claimed = self.d1.query(
                 """UPDATE inspections SET org_id = ?, turbine_id = ?, inspection_date = ?, package_status = ?,
                      schema_version = ?, model_name = ?, model_version = ?, source_video = ?, expected_points = ?,
                      image_count = ?, detection_count = ?, approved_by = ?, approved_at = ?, upload_tool = ?
-                   WHERE id = ? AND status != 'published'""", head[1:] + [iid]),
-                ("DELETE FROM inspection_points WHERE inspection_id = ?", [iid])]   # cascades to old detections
+                   WHERE id = ? AND status = 'uploading' RETURNING id""", head[1:] + [iid])
+            if not claimed:
+                return self._not_a_draft_any_more(iid, org_id, manifest, emit)
+            stmts = [("DELETE FROM inspection_points WHERE inspection_id = ? AND EXISTS (SELECT 1 FROM inspections "
+                      "WHERE id = ? AND status = 'uploading')", [iid, iid])]   # cascades to old detections
         else:
             stmts = [(
                 """INSERT INTO inspections (id, org_id, turbine_id, inspection_date, status, package_status,
@@ -863,14 +879,21 @@ class Cloud:
                 emit({"phase": "database", "done": min(i + BATCH_SIZE, len(stmts)), "total": len(stmts)})
             # 3. trend + publish: from here on the dashboard shows it to everyone in the organization
             emit({"phase": "publishing", "message": "Publishing"})
-            self.d1.batch([
+            # only a row that is still 'uploading' becomes published (a discard may have started meanwhile), and
+            # the activity line is only written when this publish did it
+            published_at = _now()
+            done = self.d1.batch([
                 (TREND_SQL, [turbine_id, manifest["inspection_date"], iid]),
-                ("UPDATE inspections SET status = 'published', published_at = ? WHERE id = ?", [_now(), iid]),
-                ("INSERT INTO activity_events (org_id, user_id, sector, type, detail_json) VALUES (?, NULL, 'wind', "
-                 "'inspection_published', ?)",
+                ("UPDATE inspections SET status = 'published', published_at = ? WHERE id = ? AND status = 'uploading' "
+                 "RETURNING id", [published_at, iid]),
+                ("INSERT INTO activity_events (org_id, user_id, sector, type, detail_json) SELECT ?, NULL, 'wind', "
+                 "'inspection_published', ? WHERE EXISTS (SELECT 1 FROM inspections WHERE id = ? "
+                 "AND status = 'published' AND published_at = ?)",
                  [org_id, json.dumps({"inspection_id": iid, "turbine": manifest["turbine_code"],
-                                      "approved_by": approved_by, "tool": f"inspection-studio {__version__}"})]),
+                                      "approved_by": approved_by, "tool": f"inspection-studio {__version__}"}),
+                  iid, published_at]),
             ])
+            claimed = len(done) > 1 and bool(done[1])
         except CloudError as e:
             if not draft:   # a new row is removed again; a draft stays a draft and Publish can be repeated
                 try:
@@ -881,12 +904,25 @@ class Cloud:
                 raise CloudError("A detection ID in this package is already used by another inspection. Re-run "
                                  "the photos with 'Re-process every photo' to get new IDs.") from None
             raise
+        if not claimed:
+            return self._not_a_draft_any_more(iid, org_id, manifest, emit)
         result = {"status": "published", "inspection_id": iid, "org_id": org_id, "turbine_id": turbine_id,
                   "from_draft": draft,
                   "turbine_code": manifest["turbine_code"], "images_sent": sent, "images_already_there": skipped,
                   "detections": manifest["detection_count"], "finished_at": _now()}
         emit({"phase": "done", **result})
         return result
+
+    def _not_a_draft_any_more(self, iid: str, org_id: str, manifest: dict, emit: Progress) -> dict[str, Any]:
+        """The draft stopped being 'uploading' during the upload: published from another laptop (then it is done),
+        or discarded / being discarded (then it must not be published)."""
+        row = self.inspection_row(iid)
+        if row and row["status"] == "published" and row["org_id"] == org_id:
+            emit({"phase": "done", "message": "Already published"})
+            return {"status": "published", "inspection_id": iid, "already_published": True,
+                    "org_id": org_id, "turbine_code": manifest["turbine_code"], "images_sent": 0,
+                    "images_already_there": manifest["image_count"]}
+        raise CloudError(DISCARDING)
 
     # ---- upload-first drafts --------------------------------------------------
     def inspection_row(self, inspection_id: str) -> dict | None:
@@ -906,16 +942,26 @@ class Cloud:
             raise CloudError("This inspection is already published; it cannot become a draft again.")
         if row and row["org_id"] != org_id:
             raise CloudError("This inspection ID is already used by another organization.")
+        if row and row["status"] == "failed":
+            raise CloudError(DISCARDING)
         package_status = "partial" if unavailable else "complete"
         common = [inspection_date, package_status, schema_version, "pending", "pending", source_video, 240,
                   len(images), 0, f"inspection-studio {__version__}"]
         stmts: list[tuple[str, list[Any]]] = []
         if row:
-            stmts.append(("""UPDATE inspections SET turbine_id = ?, inspection_date = ?, package_status = ?,
+            # still a draft? (another laptop may have published or discarded it since it was read)
+            claimed = self.d1.query("""UPDATE inspections SET turbine_id = ?, inspection_date = ?, package_status = ?,
                                schema_version = ?, model_name = ?, model_version = ?, source_video = ?,
                                expected_points = ?, image_count = ?, detection_count = ?, upload_tool = ?
-                             WHERE id = ? AND status != 'published'""", [turbine_id] + common + [inspection_id]))
-            stmts.append(("DELETE FROM inspection_points WHERE inspection_id = ?", [inspection_id]))
+                             WHERE id = ? AND status = 'uploading' RETURNING id""",
+                                    [turbine_id] + common + [inspection_id])
+            if not claimed:
+                now = self.inspection_row(inspection_id)
+                if now and now["status"] == "published":
+                    raise CloudError("This inspection is already published; it cannot become a draft again.")
+                raise CloudError(DISCARDING)
+            stmts.append(("DELETE FROM inspection_points WHERE inspection_id = ? AND EXISTS (SELECT 1 FROM "
+                          "inspections WHERE id = ? AND status = 'uploading')", [inspection_id, inspection_id]))
         else:
             stmts.append(("""INSERT INTO inspections (id, org_id, turbine_id, inspection_date, status, package_status,
                                schema_version, model_name, model_version, source_video, expected_points, image_count,
@@ -955,14 +1001,17 @@ class Cloud:
 
     def discard_draft(self, inspection_id: str, by: str | None, org_id: str | None = None,
                       progress: Progress | None = None, cancel: threading.Event | None = None) -> dict[str, Any]:
-        """Deletes a draft's photos and then its rows. Refuses a published inspection. With no row (already
-        discarded, or the upload stopped before the draft was written) it removes any photos left in the draft's
-        folder."""
+        """Hides the draft (status 'failed', so it can no longer be published), deletes its photos and then its
+        rows. Refuses a published inspection. With no row (already discarded, or the upload stopped before the
+        draft was written) it removes any photos left in the draft's folder. A discard that stopped half-way can
+        simply be run again."""
         row = self.inspection_row(inspection_id)
         if row and row["status"] == "published":
             raise CloudError("This inspection is published. Use Delete from CompliQ instead.")
         if row:
-            return {**self.delete(inspection_id, by, progress, cancel), "discarded": True}
+            result = self.delete(inspection_id, by, progress, cancel, draft_only=True)
+            if result.get("deleted"):
+                return {**result, "discarded": True}
         removed = 0
         if org_id:
             keys = self.r2.list_keys(f"org/{org_id}/insp/{inspection_id}/")
@@ -983,13 +1032,20 @@ class Cloud:
 
     # ---- delete ------------------------------------------------------------
     def delete(self, inspection_id: str, by: str | None, progress: Progress | None = None,
-               cancel: threading.Event | None = None) -> dict[str, Any]:
-        """Photos first, then the rows (the dashboard removes a turbine the same way): every point's image plus
-        anything else in the inspection's folder, DELETE_PARALLEL at a time. The rows go only when every photo is
-        gone, so a stopped or failed delete can simply be run again, and no photo is left without a row."""
+               cancel: threading.Event | None = None, draft_only: bool = False) -> dict[str, Any]:
+        """Hides the inspection first (one UPDATE to status 'failed', so customers never see it with photos
+        missing and nobody can publish it meanwhile), then the photos (every point's image plus anything else in
+        the inspection's folder, DELETE_PARALLEL at a time), then the rows. The rows go only when every photo is
+        gone, so a stopped or failed delete can simply be run again, and no photo is left without a row.
+        draft_only: refuse (and never touch) an inspection that is published."""
         emit = progress or (lambda _e: None)
-        rows = self.d1.query("SELECT org_id FROM inspections WHERE id = ?", [inspection_id])
+        rows = self.d1.query("UPDATE inspections SET status = 'failed' WHERE id = ?"
+                             + (" AND status IN ('uploading', 'failed')" if draft_only else "")
+                             + " RETURNING org_id", [inspection_id])
         if not rows:
+            row = self.inspection_row(inspection_id)
+            if row and row["status"] == "published":
+                raise CloudError("This inspection is published. Use Delete from CompliQ instead.")
             return {"deleted": False, "inspection_id": inspection_id, "message": "Not in the database"}
         org_id = rows[0]["org_id"]
         emit({"phase": "listing", "message": "Listing the photos"})
@@ -1008,8 +1064,8 @@ class Cloud:
             raise CloudError(f"{len(failed)} of {len(keys_sorted)} photos could not be deleted, so the inspection was "
                              "kept in CompliQ. Try again.", failed[:10])
         emit({"phase": "database", "message": "Removing the inspection from CompliQ"})
-        self.d1.batch([
-            ("DELETE FROM inspections WHERE id = ?", [inspection_id]),      # cascades to points, detections, reviews
+        self.d1.batch([   # the DELETE cascades to points, detections, reviews
+            ("DELETE FROM inspections WHERE id = ? AND status != 'published'", [inspection_id]),
             ("INSERT INTO activity_events (org_id, user_id, sector, type, detail_json) VALUES (?, NULL, 'wind', "
              "'inspection_deleted', ?)",
              [org_id, json.dumps({"inspection_id": inspection_id, "by": by, "tool": f"inspection-studio {__version__}"})]),
