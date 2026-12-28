@@ -1018,9 +1018,22 @@ async function generatePDFReport() {
     await Promise.all([loadBladeFindings(), loadStationBoxes()]);
     const sel = rgSelection();
     if (!sel.turbine) throw new Error('No turbine selected');
-    // Other orgs: the findings/boxes/photos must be the report turbine's own inspection.
-    if (!rgIsPlatformOrg()) await activateOrgTurbine(sel.turbine.id);
+    // Other orgs: the findings/boxes/photos must be the report turbine's own inspection. The report is built from
+    // the turbine selected now; if the screen switches to another turbine while it is being made, it stops instead
+    // of mixing two turbines' findings and photos.
+    let sameTurbine = () => true;
+    if (!rgIsPlatformOrg()) {
+      await activateOrgTurbine(sel.turbine.id);
+      const key = String(sel.turbine.id);
+      if (ORG_INSP.activeId !== key) throw new Error('the inspection data for this turbine could not be loaded. Try again.');
+      const ticket = ORG_INSP.ticket;
+      sameTurbine = () => ORG_INSP.ticket === ticket && ORG_INSP.activeId === key;
+    }
+    const checkTurbine = () => {
+      if (!sameTurbine()) throw new Error('another turbine was selected while the report was being made. Download it again.');
+    };
     const coverExtras = await rgCoverExtras(sel.turbine);
+    checkTurbine();
     const rows = rgFindings(sel);
     const g97 = isG97Turbine(sel.turbine);
     const multi = sel.blades.length > 1;
@@ -1059,6 +1072,8 @@ async function generatePDFReport() {
           progress(`Loading photos ${done}/${stationCount}…`);
           try {
             const photo = await rgStationPhoto(b, side, index);
+            if (!sameTurbine()) photo?.bmp.close?.();
+            checkTurbine();
             if (!photo) continue;
             STATION_ASPECT[`${b}-${side}-${index}`] = photo.bmp.width / photo.bmp.height;
             const boxes = (STATION_BOXES.byKey[`${b}-${side}-${index}`] || []).filter(x => Array.isArray(x.bbox_norm));
@@ -1082,6 +1097,7 @@ async function generatePDFReport() {
     await rgUseFonts(doc);
     const L = new RGLayout(doc);
     const logo = await rgLogo();
+    checkTurbine();   // the pages below read the active turbine's inspection (date, report number)
 
     /* Page 2: inspection details + summary */
     rgDetailsPage(L, sel, rows, stationCount);
@@ -1143,6 +1159,7 @@ async function generatePDFReport() {
       showToast('Cover page could not be added; downloading the generated pages only.', 'error');
     }
 
+    checkTurbine();
     const serials = sel.blades.map(b => String(bladeSerial(b, sel.turbine) || b).replace(/[^\w-]+/g, '_'));
     const bladePart = multi ? `_Blades${serials.join('-')}` : `_Blade${serials[0]}`;
     const filename = inspectionReportDownloadName().replace(/\.pdf$/i, `${bladePart}_${sel.sides.join('-')}.pdf`);

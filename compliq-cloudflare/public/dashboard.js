@@ -594,12 +594,22 @@ async function loadOrgTurbineInspection(turbine) {
   return job;
 }
 
-/** Put one turbine's inspection into BLADE_FINDINGS / STATION_BOXES (the stores the Asset and Report screens read). */
+/** True when the turbine has a published inspection that should have loaded but did not (a failed request). */
+function orgInspectionFailed(turbine, data) {
+  return !data && !!turbine?.latestInspectionId && !!window.CompliQApi?.hasSession();
+}
+
+/**
+ * Put one turbine's inspection into BLADE_FINDINGS / STATION_BOXES (the stores the Asset and Report screens read).
+ * A failed load is not "no findings": the stores keep what they had, the turbine is not marked active, and the
+ * next selection or report tries again.
+ */
 async function activateOrgTurbine(id) {
   const turbine = orgTurbineById(id);
   const ticket = ++ORG_INSP.ticket;
   const data = turbine ? await loadOrgTurbineInspection(turbine) : null;
   if (ticket !== ORG_INSP.ticket) return data;   // a newer selection won
+  if (orgInspectionFailed(turbine, data)) return null;
   ORG_INSP.activeId = turbine ? String(turbine.id) : null;
   BLADE_FINDINGS.rows = data?.rows || [];
   BLADE_FINDINGS.ready = true;
@@ -614,7 +624,13 @@ function whenOrgTurbineActive(id, render) {
   const turbine = orgTurbineById(id);
   const key = turbine ? String(turbine.id) : null;
   if (!key || ORG_INSP.activeId === key) return true;
-  activateOrgTurbine(key).then(() => { if (ORG_INSP.activeId === key) render(); });
+  const ticket = ORG_INSP.ticket + 1;   // the ticket activateOrgTurbine takes below
+  activateOrgTurbine(key).then(() => {
+    if (ORG_INSP.activeId === key) render();
+    else if (ticket === ORG_INSP.ticket && orgInspectionFailed(turbine, null)) {
+      showToast(`Could not load the inspection for ${turbine.assetId || 'this turbine'}. Try again.`, 'error');
+    }
+  });
   return false;
 }
 
@@ -716,6 +732,7 @@ async function loadOrgAnalytics(db) {
     }).filter(Boolean);
   } catch (err) {
     console.error('Could not load inspection analytics:', err?.message || err);
+    showToast('Could not load the inspection findings for Analytics. Reload the page to try again.', 'error');
   }
 }
 
