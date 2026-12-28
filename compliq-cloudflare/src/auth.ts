@@ -168,14 +168,19 @@ export async function userFromToken(db: D1Database, token: string) {
 // Routes a user with a temporary password may still call.
 const WHILE_TEMPORARY = new Set(["GET /api/account", "GET /api/auth/me", "POST /api/account/password", "POST /api/auth/logout"]);
 
-export const requireUser: MiddlewareHandler<Env> = async (c, next) => {
-  // Some routes match two registrations (e.g. "/turbines" and "/turbines/*"): the session was already checked
-  // for this request, so skip the second database lookup. Only this middleware sets "user".
-  if (c.get("user")) return next();
+/** The request's session token (401 without one), after the cross-site check. */
+export function requestToken(c: C) {
   const { token, viaCookie } = sessionToken(c);
   if (!token) fail(401, "Please sign in to continue.");
   checkOrigin(c, viaCookie);
-  const found = await userFromToken(c.env.DB, token!);
+  return token!;
+}
+
+/**
+ * What requireUser checks once the session row has been read: a live session of an active user, and no temporary
+ * password. Also used by a route that reads the session in the same query as its own data (GET /points/:id/image).
+ */
+export function acceptSession<T extends User>(c: C, found: { u: T; tokenHash: string } | null): T {
   if (!found) fail(401, "Your session has expired. Please sign in again.");
   const { u, tokenHash } = found!;
   if (u.must_change_password && !WHILE_TEMPORARY.has(`${c.req.method} ${c.req.path}`))
@@ -183,6 +188,15 @@ export const requireUser: MiddlewareHandler<Env> = async (c, next) => {
       { error: "Please set a new password before continuing.", code: "PASSWORD_CHANGE_REQUIRED" }, { status: 403 }) });
   c.set("user", u);
   c.set("tokenHash", tokenHash);
+  return u;
+}
+
+export const requireUser: MiddlewareHandler<Env> = async (c, next) => {
+  // Some routes match two registrations (e.g. "/turbines" and "/turbines/*"): the session was already checked
+  // for this request, so skip the second database lookup. Only this middleware sets "user".
+  if (c.get("user")) return next();
+  const token = requestToken(c);
+  acceptSession(c, await userFromToken(c.env.DB, token));
   await next();
 };
 

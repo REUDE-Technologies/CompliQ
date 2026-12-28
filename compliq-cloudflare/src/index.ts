@@ -45,7 +45,8 @@ const loginOnly = async (c: import("hono").Context<Env>) => {
   }
   const res = await c.env.ASSETS.fetch(c.req.raw);
   const out = new Response(res.body, res);
-  out.headers.set("cache-control", "private, no-store");
+  // The report cover template changes only with a deploy: the browser may keep it for an hour (no lookup per report).
+  out.headers.set("cache-control", c.req.path === "/reports/cover-template.pdf" ? "private, max-age=3600" : "private, no-store");
   return out;
 };
 app.get("/reports/*", loginOnly);

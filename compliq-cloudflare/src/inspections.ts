@@ -1,13 +1,14 @@
 // Inspection routes from the ML / backend plan: turbines, blade map points, images, upload and review.
 import { Hono } from "hono";
-import { type Env, type C, type User, requireUser, isGlobalAdmin, canReview, now, fail, readJson } from "./auth";
+import { type Env, type C, type User, requireUser, requestToken, acceptSession, isGlobalAdmin, canReview, now, fail, readJson } from "./auth";
 import { sha256 } from "./security";
 import { readBodyCapped } from "./body";
 import { sendStoredFile } from "./files";
 
 export const inspections = new Hono<Env>();
+// GET /points/:id/image is not in this list: it makes the same checks itself, in one query with its own lookup.
 for (const path of ["/classes", "/severity-levels", "/turbines", "/turbines/*", "/analytics/*", "/fleet/*", "/inspections",
-  "/inspections/*", "/points/*", "/detections/*", "/clients", "/clients/*"]) {
+  "/inspections/*", "/detections/*", "/clients", "/clients/*"]) {
   inspections.use(path, requireUser);
   // Blade inspections belong to the wind dashboard; solar accounts get 404 here.
   inspections.use(path, async (c, next) => {
@@ -44,8 +45,11 @@ const visible = (_u: User, i: InspectionRow | null) => !!i && i.status === "publ
 // ---------- turbines and fleet ----------
 // Global admin sees every organization (or one with ?org_id=); everyone else only their own.
 const orgScope = (c: C, u: User) => (isGlobalAdmin(u) ? c.req.query("org_id") ?? null : u.org_id);
+// The one definition of a turbine's latest inspection (INSTRUCTIONS.md): newest inspection date, then newest publish,
+// then id, so a tie always picks the same row. Matches idx_inspections_latest and the Studio's CURRENT_SQL.
+const LATEST_ORDER = "inspection_date DESC, published_at DESC, id DESC";
 const LATEST = `(SELECT id FROM inspections WHERE turbine_id = t.id AND status = 'published'
-                  ORDER BY inspection_date DESC LIMIT 1)`;
+                  ORDER BY ${LATEST_ORDER} LIMIT 1)`;
 
 /**
  * The latest published inspection of each turbine in scope (org = null: every organization), then its non-rejected
@@ -53,8 +57,8 @@ const LATEST = `(SELECT id FROM inspections WHERE turbine_id = t.id AND status =
  * `where` filters turbines by organization with a plain `t.org_id = ?1`, which can use an index (the old
  * `(? IS NULL OR t.org_id = ?)` could not).
  */
-const scopeWhere = (org: string | null, col = "t.org_id") => (org == null ? "" : `WHERE ${col} = ?1`);
-const bindScope = (stmt: D1PreparedStatement, org: string | null) => (org == null ? stmt : stmt.bind(org));
+export const scopeWhere = (org: string | null, col = "t.org_id") => (org == null ? "" : `WHERE ${col} = ?1`);
+export const bindScope = (stmt: D1PreparedStatement, org: string | null) => (org == null ? stmt : stmt.bind(org));
 
 inspections.get("/turbines", async (c) => {
   const org = orgScope(c, c.get("user"));
@@ -113,14 +117,13 @@ inspections.get("/turbines", async (c) => {
 
 // Analytics uses the most recent published inspection per turbine so old inspections don't inflate active counts.
 // The organization scope comes from the authenticated user (global admins may request an org_id filter).
-// The latest inspection is looked up once per turbine (index idx_inspections_latest) instead of once per finding.
+// The latest inspection is looked up once per turbine (index idx_inspections_latest) instead of once per finding,
+// and only for the turbines in scope: the organization filter is applied at the first read of turbines.
 inspections.get("/analytics/anomalies", async (c) => {
   const org = orgScope(c, c.get("user"));
   const { results } = await bindScope(c.env.DB.prepare(
     `WITH latest AS (
-       SELECT (SELECT li.id FROM inspections li WHERE li.turbine_id = t.id AND li.status = 'published'
-                ORDER BY li.inspection_date DESC, li.published_at DESC, li.id DESC LIMIT 1) AS id
-         FROM turbines t
+       SELECT ${LATEST} AS id FROM turbines t ${scopeWhere(org)}
      )
      SELECT d.id, d.class AS type, COALESCE(d.severity, d.severity_suggested, 1) AS severity,
             d.review_status AS status, d.source, i.turbine_id AS turbineId, t.code AS assetCode,
@@ -146,27 +149,31 @@ inspections.get("/turbines/:id", async (c) => {
 inspections.get("/turbines/:id/inspections", async (c) => {
   const u = c.get("user");
   const org = orgScope(c, u);
+  // worst_cat: the points' stored worst CAT (inspection_points.max_severity, kept current by the review PATCH below),
+  // one index read per inspection. Rows without it (written before it was kept, or no findings) fall back to
+  // reading that inspection's findings, which gives the same value.
   const { results } = await c.env.DB.prepare(
     `SELECT i.id, i.inspection_date, i.status, i.package_status, i.model_name, i.model_version, i.image_count,
             i.detection_count, i.published_at,
-            (SELECT MAX(COALESCE(d.severity, d.severity_suggested)) FROM detections d
-              WHERE d.inspection_id = i.id AND d.review_status != 'rejected') AS worst_cat
+            COALESCE((SELECT MAX(p.max_severity) FROM inspection_points p WHERE p.inspection_id = i.id),
+                     (SELECT MAX(COALESCE(d.severity, d.severity_suggested)) FROM detections d
+                       WHERE d.inspection_id = i.id AND d.review_status != 'rejected')) AS worst_cat
        FROM inspections i JOIN turbines t ON t.id = i.turbine_id
       WHERE i.turbine_id = ? AND (? IS NULL OR t.org_id = ?) AND i.status = 'published'
-      ORDER BY i.inspection_date DESC`)
+      ORDER BY i.inspection_date DESC, i.published_at DESC, i.id DESC`)
     .bind(c.req.param("id"), org, org).all();
   return c.json({ inspections: results });
 });
 
 inspections.get("/fleet/summary", async (c) => {
   const org = orgScope(c, c.get("user"));
-  const latest = `SELECT ${LATEST} AS id FROM turbines t WHERE (?1 IS NULL OR t.org_id = ?1)`;
+  const latest = `SELECT ${LATEST} AS id FROM turbines t ${scopeWhere(org)}`;
   const live = `FROM detections d WHERE d.inspection_id IN (${latest}) AND d.review_status != 'rejected'`;
   const [byCat, byClass, turbines] = await c.env.DB.batch([
-    c.env.DB.prepare(`SELECT COALESCE(d.severity, d.severity_suggested) AS cat, COUNT(*) AS n ${live} GROUP BY 1 ORDER BY 1`).bind(org),
-    c.env.DB.prepare(`SELECT d.class, COUNT(*) AS n ${live} GROUP BY 1 ORDER BY 2 DESC`).bind(org),
-    c.env.DB.prepare(`SELECT COUNT(*) AS total, SUM(${LATEST} IS NOT NULL) AS inspected FROM turbines t
-                       WHERE (?1 IS NULL OR t.org_id = ?1)`).bind(org),
+    bindScope(c.env.DB.prepare(`SELECT COALESCE(d.severity, d.severity_suggested) AS cat, COUNT(*) AS n ${live} GROUP BY 1 ORDER BY 1`), org),
+    bindScope(c.env.DB.prepare(`SELECT d.class, COUNT(*) AS n ${live} GROUP BY 1 ORDER BY 2 DESC`), org),
+    bindScope(c.env.DB.prepare(`SELECT COUNT(*) AS total, SUM(${LATEST} IS NOT NULL) AS inspected FROM turbines t
+                       ${scopeWhere(org)}`), org),
   ]);
   return c.json({ by_cat: byCat.results, by_class: byClass.results, turbines: turbines.results[0] });
 });
@@ -195,16 +202,24 @@ inspections.get("/inspections/:id/points", async (c) => {
   return c.json({ inspection, blades: blades.results, points: points.results, detections: detections.results });
 });
 
+// One D1 query per photo (a blade map loads many): the session, its user and the point are read together, instead of
+// requireUser's session lookup followed by the point lookup. The checks are requireUser's (acceptSession), the
+// wind-sector check above, then the same organization and published checks as before.
 inspections.get("/points/:id/image", async (c) => {
-  const u = c.get("user");
+  const tokenHash = await sha256(requestToken(c));
   const row = await c.env.DB.prepare(
-    `SELECT p.image_key, i.id, i.org_id, i.turbine_id, i.status, i.inspection_date
-       FROM inspection_points p JOIN inspections i ON i.id = p.inspection_id
-      WHERE p.id = ? AND (? = 1 OR i.org_id = ?)`)
-    .bind(Number(c.req.param("id")), isGlobalAdmin(u) ? 1 : 0, u.org_id)
-    .first<InspectionRow & { image_key: string | null }>();
-  if (!row?.image_key || !visible(u, row)) return c.json({ error: "Not found" }, 404);
-  return (await sendStoredFile(c, row.image_key, () => "image/webp")) ?? c.json({ error: "Image missing" }, 404);
+    `SELECT u.*, o.org_key, o.name AS org_name, o.is_platform,
+            p.image_key AS point_image_key, i.org_id AS point_org_id, i.status AS point_status
+       FROM users u JOIN organizations o ON o.id = u.org_id JOIN sessions s ON s.user_id = u.id
+            LEFT JOIN inspection_points p ON p.id = ?3 LEFT JOIN inspections i ON i.id = p.inspection_id
+      WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.status = 'active'`)
+    .bind(tokenHash, now(), Number(c.req.param("id")))
+    .first<User & { point_image_key: string | null; point_org_id: string | null; point_status: string | null }>();
+  const u = acceptSession(c, row ? { u: row, tokenHash } : null);
+  if (u.sector !== "wind" && !isGlobalAdmin(u)) return c.json({ error: "Not found" }, 404);
+  if (!u.point_image_key || u.point_status !== "published" || !(isGlobalAdmin(u) || u.point_org_id === u.org_id))
+    return c.json({ error: "Not found" }, 404);
+  return (await sendStoredFile(c, u.point_image_key, () => "image/webp")) ?? c.json({ error: "Image missing" }, 404);
 });
 
 // ---------- upload: create -> images -> complete ----------
@@ -356,6 +371,56 @@ inspections.put("/inspections/:id/images/:code", async (c) => {
   return c.json({ ok: true });
 });
 
+// ---------- trend (new / stable / worsening) ----------
+// Same rule as TREND_SQL in compliq_studio/compliq_studio/cloud.py: change both in one PR. Each finding of inspection ?2
+// is compared with the same class at the same position code in inspection ?1, the turbine's previous published
+// inspection, which the caller looks up once. The previous point is found through UNIQUE(inspection_id, position_code)
+// and its findings through idx_detections_point, so a finding reads a few rows instead of every same-class finding of
+// the previous inspection. An unknown length on either side is 'stable', never 'worsening'.
+const TREND_SQL = `UPDATE detections SET trend = (
+  SELECT CASE WHEN prev.id IS NULL THEN 'new'
+              WHEN detections.length_mm IS NULL OR prev.length_mm IS NULL THEN 'stable'
+              WHEN detections.length_mm > prev.length_mm * 1.1 THEN 'worsening'
+              ELSE 'stable' END
+    FROM (SELECT 1) LEFT JOIN (
+      SELECT d2.id, d2.length_mm FROM inspection_points p1
+        JOIN inspection_points p2 ON p2.inspection_id = ?1 AND p2.position_code = p1.position_code
+        JOIN detections d2 ON d2.point_id = p2.id AND d2.class = detections.class AND d2.review_status != 'rejected'
+       WHERE p1.id = detections.point_id
+       ORDER BY d2.length_mm DESC LIMIT 1) prev)
+WHERE inspection_id = ?2`;
+
+export type TrendInspection = { id: string; inspection_date: string; published_at: string | null };
+
+/** A turbine's published inspections, for trendStatements. */
+export async function publishedInspections(db: D1Database, turbineId: string) {
+  return (await db.prepare("SELECT id, inspection_date, published_at FROM inspections WHERE turbine_id = ? AND status = 'published'")
+    .bind(turbineId).all<TrendInspection>()).results;
+}
+
+/** SQLite's ascending order for TEXT values (NULL first). */
+const textOrder = (a: string | null, b: string | null) => (a === b ? 0 : a == null ? -1 : b == null ? 1 : a < b ? -1 : 1);
+
+/**
+ * Trend statements for every published inspection of one turbine (`rows`, with any change being saved already
+ * applied). Each inspection is compared with its previous one: the latest, in the shared order
+ * (inspection_date, published_at, id), of those with an earlier inspection date. No previous inspection: all 'new'.
+ * Run after a publish or an inspection date change, so a back-filled or re-dated inspection never leaves the later
+ * ones with stale labels.
+ */
+export function trendStatements(db: D1Database, rows: TrendInspection[]) {
+  const sorted = [...rows].sort((a, b) => textOrder(a.inspection_date, b.inspection_date)
+    || textOrder(a.published_at, b.published_at) || textOrder(a.id, b.id));
+  let firstOfDate = 0;                                    // index of the first inspection with the current date
+  return sorted.map((row, i) => {
+    if (i > 0 && sorted[i - 1].inspection_date !== row.inspection_date) firstOfDate = i;
+    const prev = firstOfDate > 0 ? sorted[firstOfDate - 1] : null;
+    return prev
+      ? db.prepare(TREND_SQL).bind(prev.id, row.id)
+      : db.prepare("UPDATE detections SET trend = 'new' WHERE inspection_id = ?").bind(row.id);
+  });
+}
+
 inspections.post("/inspections/:id/complete", async (c) => {
   const u = c.get("user");
   if (!canReview(u)) return c.json({ error: "Not allowed" }, 403);
@@ -366,25 +431,13 @@ inspections.post("/inspections/:id/complete", async (c) => {
     "SELECT position_code FROM inspection_points WHERE inspection_id = ? AND status = 'inspected' AND image_uploaded = 0")
     .bind(insp.id).all<{ position_code: string }>();
   if (results.length) return c.json({ error: "Images missing", missing_images: results.map((r) => r.position_code) }, 409);
+  // Trend labels of this inspection and of the turbine's other published ones (one may now sit between two others),
+  // in the same transaction as the publish.
+  const publishedAt = now();
+  const others = (await publishedInspections(c.env.DB, insp.turbine_id)).filter((r) => r.id !== insp.id);
   await c.env.DB.batch([
-    // Trend: same class at the same position code in this turbine's previous published inspection
-    c.env.DB.prepare(
-      `UPDATE detections SET trend = (
-         SELECT CASE WHEN prev.id IS NULL THEN 'new'
-                     WHEN COALESCE(detections.length_mm, 0) > COALESCE(prev.length_mm, 0) * 1.1 THEN 'worsening'
-                     ELSE 'stable' END
-           FROM (SELECT 1) LEFT JOIN (
-             SELECT d2.id, d2.length_mm FROM detections d2
-               JOIN inspection_points p2 ON p2.id = d2.point_id
-               JOIN inspection_points p1 ON p1.id = detections.point_id
-              WHERE d2.inspection_id = (SELECT i2.id FROM inspections i2
-                                         WHERE i2.turbine_id = ? AND i2.status = 'published' AND i2.inspection_date < ?
-                                         ORDER BY i2.inspection_date DESC LIMIT 1)
-                AND p2.position_code = p1.position_code AND d2.class = detections.class
-                AND d2.review_status != 'rejected'
-              ORDER BY d2.length_mm DESC LIMIT 1) prev)
-       WHERE inspection_id = ?`).bind(insp.turbine_id, insp.inspection_date, insp.id),
-    c.env.DB.prepare("UPDATE inspections SET status = 'published', published_at = ? WHERE id = ?").bind(now(), insp.id),
+    ...trendStatements(c.env.DB, [...others, { id: insp.id, inspection_date: insp.inspection_date, published_at: publishedAt }]),
+    c.env.DB.prepare("UPDATE inspections SET status = 'published', published_at = ? WHERE id = ?").bind(publishedAt, insp.id),
     c.env.DB.prepare("INSERT INTO activity_events (org_id, user_id, type, detail_json) VALUES (?, ?, 'inspection_published', ?)")
       .bind(insp.org_id, u.id, JSON.stringify({ inspection_id: insp.id })),
   ]);

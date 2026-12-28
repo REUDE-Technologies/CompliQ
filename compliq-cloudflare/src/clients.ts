@@ -5,6 +5,8 @@
 import { Hono } from "hono";
 import { type Env, type C, type User, isGlobalAdmin, fail, readJson, str, checkText } from "./auth";
 import { readBodyCapped } from "./body";
+import { scopeWhere, bindScope } from "./inspections";
+import { sendStoredFile } from "./files";
 
 export const clients = new Hono<Env>();
 
@@ -40,10 +42,11 @@ const ownedTurbine = (c: C, u: User) =>
 // ---------- clients ----------
 clients.get("/clients", async (c) => {
   const org = orgFor(c, c.get("user"), false);
-  const { results } = await c.env.DB.prepare(
+  // One organization: a plain cl.org_id = ?1 that uses idx_clients_org; the global admin without org_id: every client.
+  const { results } = await bindScope(c.env.DB.prepare(
     `SELECT cl.id, cl.org_id, cl.name, cl.created_at,
             (SELECT COUNT(*) FROM turbines t WHERE t.client_id = cl.id) AS turbines
-       FROM clients cl WHERE (? IS NULL OR cl.org_id = ?) ORDER BY cl.name COLLATE NOCASE`).bind(org, org).all();
+       FROM clients cl ${scopeWhere(org, "cl.org_id")} ORDER BY cl.name COLLATE NOCASE`), org).all();
   return c.json({ clients: results });
 });
 
@@ -134,11 +137,9 @@ clients.put("/turbines/:id/cover", async (c) => {
 clients.get("/turbines/:id/cover", async (c) => {
   const turbine = await ownedTurbine(c, c.get("user"));
   if (!turbine?.cover_image_key) return c.json({ error: "Not found" }, 404);
-  const obj = await c.env.FILES.get(turbine.cover_image_key);
-  if (!obj) return c.json({ error: "Not found" }, 404);
-  return new Response(obj.body, { headers: {
-    "content-type": obj.httpMetadata?.contentType || "image/jpeg",
-    "cache-control": "private, max-age=300", etag: obj.httpEtag } });
+  // ETag / 304: after the 5 minutes the browser revalidates instead of downloading the photo (up to 5 MB) again.
+  return (await sendStoredFile(c, turbine.cover_image_key, (obj) => obj.httpMetadata?.contentType || "image/jpeg",
+    "private, max-age=300")) ?? c.json({ error: "Not found" }, 404);
 });
 
 clients.delete("/turbines/:id/cover", async (c) => {
