@@ -313,6 +313,7 @@
   <button class="tab-btn" onclick="switchTab('orgs')">🏢 Organizations</button>
   <button class="tab-btn" onclick="switchTab('fleet')">🌬️ Fleet</button>
   <button class="tab-btn" onclick="switchTab('approvals')">⏳ Pending Approvals <span id="pending-badge" style="background:var(--teal);color:var(--deep);border-radius:20px;padding:1px 7px;font-size:0.7rem;margin-left:4px;font-weight:800;"></span></button>
+  <button class="tab-btn" onclick="switchTab('demo')">📨 Demo Requests</button>
 </nav>
 
 <!-- ══════════════════════════════════════
@@ -741,6 +742,15 @@
     <div id="approvals-list"></div>
   </section>
 
+  <!-- ─────────────────────────
+       TAB: DEMO REQUESTS (landing page "Book Your Demo" form)
+  ───────────────────────────── -->
+  <section class="tab-panel" id="tab-demo">
+    <div class="section-heading">📨 Demo Requests</div>
+    <div class="info-banner" id="demo-banner">Loading…</div>
+    <div id="demo-list"></div>
+  </section>
+
 </div><!-- /main-content -->
 
 <!-- ══════════════════════════════════════
@@ -859,7 +869,7 @@ function switchTab(tab) {
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
   document.getElementById('tab-'+tab).classList.add('active');
   const btns = document.querySelectorAll('.tab-btn');
-  const tabOrder = ['overview','access','analytics','users','orgs','fleet','approvals'];
+  const tabOrder = ['overview','access','analytics','users','orgs','fleet','approvals','demo'];
   const idx = tabOrder.indexOf(tab);
   if (idx >= 0 && btns[idx]) {
     btns[idx].classList.add('active');
@@ -872,6 +882,7 @@ function switchTab(tab) {
   if (tab === 'orgs')       renderOrgs();
   if (tab === 'fleet')      renderFleetTab();
   if (tab === 'approvals')  renderApprovals();
+  if (tab === 'demo')       renderDemoRequests();
 }
 
 async function refreshAdminOverview({ render = true } = {}) {
@@ -1885,6 +1896,45 @@ function renderApprovals() {
         <button class="btn-reject" onclick="rejectUser('${u.email}')">✖ Reject</button>
       </div>
     </div>`).join('');
+}
+
+// "Book Your Demo" requests from the landing page (GET /api/admin/demo-requests), newest first.
+async function renderDemoRequests() {
+  const banner = document.getElementById('demo-banner');
+  const list = document.getElementById('demo-list');
+  banner.textContent = 'Loading…';
+  let requests;
+  try {
+    requests = (await CompliQApi.request('/admin/demo-requests')).requests || [];
+  } catch (error) {
+    banner.textContent = `Could not load demo requests: ${error.message}`;
+    list.innerHTML = '';
+    return;
+  }
+  if (activeTab !== 'demo') return;
+  banner.textContent = requests.length
+    ? `${requests.length} request${requests.length !== 1 ? 's' : ''} from the landing page's "Book Your Demo" form`
+    : 'No demo requests yet. Requests sent from the landing page\'s "Book Your Demo" form appear here.';
+  if (!requests.length) {
+    list.innerHTML = '<div class="empty-state"><div class="emoji">📭</div>No demo requests yet.</div>';
+    return;
+  }
+  list.innerHTML = `
+    <div class="table-card" style="margin-bottom:0;">
+      <table>
+        <thead><tr><th>Received</th><th>Name</th><th>Organisation</th><th>Email</th><th>Subject</th><th>Message</th></tr></thead>
+        <tbody>${requests.map(r => `
+          <tr>
+            <td style="white-space:nowrap;">${adminEsc(fmtDateTime(r.created_at))}</td>
+            <td>${adminEsc(r.name)}</td>
+            <td>${adminEsc(r.organization || '—')}</td>
+            <td><a style="color:var(--teal);" href="mailto:${encodeURIComponent(r.email).replace(/%40/g, '@')}">${adminEsc(r.email)}</a></td>
+            <td>${adminEsc(r.subject)}</td>
+            <td style="white-space:pre-wrap;max-width:420px;">${adminEsc(r.message || '—')}</td>
+          </tr>`).join('')}
+        </tbody>
+      </table>
+    </div>`;
 }
 
 function approveUser(email) {

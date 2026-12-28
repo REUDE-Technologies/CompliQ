@@ -149,17 +149,47 @@ function togglePwd(id) {
   inp.type = inp.type === 'password' ? 'text' : 'password';
 }
 
-function handleContactSubmit(e) {
+// "Book Your Demo": the request is saved by the Worker (POST /api/demo-requests) and listed in the admin console.
+// "Message Sent" is shown only once it is saved; otherwise the button says why and the form keeps what was typed.
+async function handleContactSubmit(e) {
   e.preventDefault();
   const form = e.target;
   const btn = form.querySelector('button[type=submit]');
+  if (btn.disabled) return;
+  const idle = btn.innerHTML;
+  const restore = (reset) => {
+    btn.innerHTML = idle;
+    btn.style.background = '';
+    btn.disabled = false;
+    if (reset) form.reset();
+  };
+  const field = (name) => (form.elements[name]?.value || '').trim();
+  btn.disabled = true;
+  btn.innerHTML = '<span>Sending…</span>';
+  let error = '';
+  try {
+    const base = String(window.COMPLIQ_API_BASE_URL || '').replace(/\/$/, '');
+    const res = await fetch(`${base}/api/demo-requests`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'compliq' },
+      body: JSON.stringify({ name: field('name'), organization: field('organization'), email: field('email'),
+        subject: field('subject'), message: field('message') }),
+    });
+    if (!res.ok) error = (await res.json().catch(() => ({}))).error || 'Could not send. Please try again.';
+  } catch (_) {
+    error = 'Could not send. Please check your connection and try again.';
+  }
+  if (error) {
+    btn.innerHTML = '';
+    const span = document.createElement('span');
+    span.textContent = error;
+    btn.appendChild(span);
+    setTimeout(() => restore(false), 4000);
+    return;
+  }
   btn.innerHTML = '<span>Message Sent ✓</span>';
   btn.style.background = 'linear-gradient(135deg,#0FA4AF,#024950)';
-  setTimeout(() => {
-    btn.innerHTML = '<span>Send Message</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>';
-    btn.style.background = '';
-    form.reset();
-  }, 3000);
+  setTimeout(() => restore(true), 3000);
 }
 
 // ── PARTICLE CANVAS ───────────────────────────

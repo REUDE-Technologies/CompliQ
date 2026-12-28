@@ -29,6 +29,13 @@ const allUsers = async (db: D1Database, where = "", ...binds: unknown[]) =>
   (await usersStmt(db, where).bind(...binds).all<User>()).results.map(publicUser);
 
 admin.get("/users", requireGlobalAdmin, async (c) => c.json(await allUsers(c.env.DB)));
+// "Book Your Demo" requests from the landing page (src/demo.ts), newest first.
+admin.get("/demo-requests", requireGlobalAdmin, async (c) => {
+  const { results } = await c.env.DB.prepare(
+    `SELECT id, name, organization, email, subject, message, created_at
+       FROM demo_requests ORDER BY created_at DESC, id DESC LIMIT 500`).all();
+  return c.json({ requests: results });
+});
 admin.get("/overview", requireGlobalAdmin, async (c) => c.json(overviewOf((await overviewStmt(c.env.DB).first<OverviewRow>())!)));
 admin.get("/dashboard", requireGlobalAdmin, async (c) => {
   const db = c.env.DB;
