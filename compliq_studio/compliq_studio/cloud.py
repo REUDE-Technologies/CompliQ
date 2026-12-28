@@ -19,6 +19,7 @@ Both end in upload(), which reuses a draft's row and skips images already in R2.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
@@ -36,6 +37,7 @@ from . import __version__
 
 Progress = Callable[[dict[str, Any]], None]
 BATCH_SIZE = 40                      # statements per D1 call (the free plan counts a batch as one query)
+MAX_PARAMS = 100                     # D1's limit of bound parameters in one statement
 DELETE_PARALLEL = 16                 # photos deleted from R2 at once
 LEFTOVER_MIN_AGE_H = 1               # a photo folder changed more recently may be an upload still running
 SECRET_FIELDS = ("api_token", "r2_secret_access_key")
@@ -56,37 +58,45 @@ def analysis_status_of(rec: dict) -> str:
         return str(rec.get("status"))
     return rec.get("analysis_status") or "analysed"
 
-# Same rule the Worker runs on publish (src/inspections.ts): same class at the same position code in this
-# turbine's previous published inspection -> none: new, length grew > 10 %: worsening, else stable.
+# The order that picks a turbine's latest published inspection; the same as the Worker's LATEST
+# (compliq-cloudflare src/inspections.ts) and idx_inspections_latest. Change both together.
+LATEST_ORDER = "inspection_date DESC, published_at DESC, id DESC"
+# The published inspection a trend compares with: the latest one dated before inspection ?2 of turbine ?1.
+# Looked up once per inspection, not once per finding.
+PREV_SQL = ("SELECT id FROM inspections WHERE turbine_id = ? AND status = 'published' AND id != ? "
+            f"AND inspection_date < ? ORDER BY {LATEST_ORDER} LIMIT 1")
+# Same rule the Worker runs on publish (src/inspections.ts): same class at the same position code in the previous
+# published inspection (params: previous inspection id, this inspection id) -> none: new, length grew > 10 %:
+# worsening, else stable; an unknown length on either side is stable. The previous point is found by its unique
+# (inspection_id, position_code), then its findings by point_id, so each finding reads only a few rows.
 TREND_SQL = """UPDATE detections SET trend = (
   SELECT CASE WHEN prev.id IS NULL THEN 'new'
-              WHEN COALESCE(detections.length_mm, 0) > COALESCE(prev.length_mm, 0) * 1.1 THEN 'worsening'
+              WHEN detections.length_mm IS NULL OR prev.length_mm IS NULL THEN 'stable'
+              WHEN detections.length_mm > prev.length_mm * 1.1 THEN 'worsening'
               ELSE 'stable' END
     FROM (SELECT 1) LEFT JOIN (
-      SELECT d2.id, d2.length_mm FROM detections d2
-        JOIN inspection_points p2 ON p2.id = d2.point_id
-        JOIN inspection_points p1 ON p1.id = detections.point_id
-       WHERE d2.inspection_id = (SELECT i2.id FROM inspections i2
-                                  WHERE i2.turbine_id = ? AND i2.status = 'published' AND i2.inspection_date < ?
-                                  ORDER BY i2.inspection_date DESC LIMIT 1)
-         AND p2.position_code = p1.position_code AND d2.class = detections.class
-         AND d2.review_status != 'rejected'
+      SELECT d2.id, d2.length_mm FROM inspection_points p1
+        JOIN inspection_points p2 ON p2.inspection_id = ? AND p2.position_code = p1.position_code
+        JOIN detections d2 ON d2.point_id = p2.id AND d2.class = detections.class AND d2.review_status != 'rejected'
+       WHERE p1.id = detections.point_id
        ORDER BY d2.length_mm DESC LIMIT 1) prev)
 WHERE inspection_id = ?"""
+TREND_NEW_SQL = "UPDATE detections SET trend = 'new' WHERE inspection_id = ?"   # no previous inspection
 
 
-# The dashboard's "current inspection" of a turbine: the newest publish wins, whatever date it carries
-# (compliq-cloudflare src/inspections.ts, CURRENT_ORDER).
+# The dashboard's "current inspection" of a turbine: its latest published inspection (LATEST_ORDER).
 CURRENT_SQL = ("SELECT j.id FROM inspections j WHERE j.turbine_id = t.id AND j.status = 'published' "
-               "ORDER BY COALESCE(j.published_at, j.created_at) DESC, j.inspection_date DESC, j.id DESC LIMIT 1")
-# An inspection's findings by CAT as [[cat, count], ...]; the reviewer's CAT, else the suggested one (0: none)
+               "ORDER BY j.inspection_date DESC, j.published_at DESC, j.id DESC LIMIT 1")
+# An inspection's findings by CAT as [[cat, count], ...]; the reviewer's CAT, else the suggested one (0: none).
+# The number of findings is the sum of the counts (_findings), so findings are read once.
 CATS_SQL = ("(SELECT json_group_array(json_array(sev, n)) FROM (SELECT COALESCE(d.severity, d.severity_suggested, 0) "
             "AS sev, COUNT(*) AS n FROM detections d WHERE d.inspection_id = {insp} AND d.review_status != 'rejected' "
             "GROUP BY 1))")
-# Who started an upload (the name typed in the Studio, kept in its 'inspection_uploaded' activity event)
-UPLOADED_BY_SQL = ("(SELECT json_extract(e.detail_json, '$.by') FROM activity_events e WHERE e.org_id = i.org_id "
-                   "AND e.type = 'inspection_uploaded' AND json_extract(e.detail_json, '$.inspection_id') = i.id "
-                   "ORDER BY e.id DESC LIMIT 1)")
+# Who started an upload (the name typed in the Studio, kept in its 'inspection_uploaded' activity event). Only
+# looked up for unfinished uploads: the name is shown only for those, and the lookup reads the activity log.
+UPLOADED_BY_SQL = ("CASE WHEN i.status = 'uploading' THEN (SELECT json_extract(e.detail_json, '$.by') "
+                   "FROM activity_events e WHERE e.org_id = i.org_id AND e.type = 'inspection_uploaded' "
+                   "AND json_extract(e.detail_json, '$.inspection_id') = i.id ORDER BY e.id DESC LIMIT 1) END")
 NO_INSPECTION = {"current_id": None, "current_date": None, "current_published_at": None, "current_photos": None,
                  "current_findings": 0, "current_cats": {}, "current_not_analysed": 0, "drafts": []}
 
@@ -98,6 +108,39 @@ def _cats(value: Any) -> dict[str, int]:
         return {str(int(c)): int(n) for c, n in pairs if c is not None}
     except (TypeError, ValueError):
         return {}
+
+
+def _findings(value: Any) -> int:
+    """The number of findings in a CATS_SQL value: the sum of its counts."""
+    try:
+        pairs = json.loads(value) if isinstance(value, str) else (value or [])
+        return sum(int(n) for _c, n in pairs)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _multi_row(head: str, row: str, rows: list[list[Any]], tail: str = "",
+               fixed: list[Any] | None = None) -> list[tuple[str, list[Any]]]:
+    """One statement per group of rows instead of one per row (a multi-row INSERT, or an IN list), as many rows
+    per statement as D1's limit of MAX_PARAMS bound parameters allows. `row` is the placeholder group of one row
+    ("(?, ?, 0)"); `fixed` are parameters of `tail` that every statement repeats once. "{seq}" in `row` becomes
+    the row's position, a literal that keeps the rows in order without costing a parameter."""
+    fixed = list(fixed or [])
+    per = max(1, (MAX_PARAMS - len(fixed)) // max(1, row.count("?")))
+    out = []
+    for i in range(0, len(rows), per):
+        chunk = rows[i:i + per]
+        groups = ", ".join(row.replace("{seq}", str(n)) for n in range(len(chunk)))
+        out.append((head + groups + tail, [v for r in chunk for v in r] + fixed))
+    return out
+
+
+def _same_value(stored: Any, new: Any) -> bool:
+    """Whether a column already holds the value that would be written (numbers compared as numbers). Anything
+    unsure counts as different, so the row is written."""
+    if isinstance(stored, (int, float)) and isinstance(new, (int, float)):
+        return float(stored) == float(new)
+    return type(stored) is type(new) and stored == new
 
 
 def r2_image_key(org_id: str, inspection_id: str, code: str) -> str:
@@ -147,9 +190,16 @@ class D1:
     def __init__(self, s: CloudSettings):
         self.s = s
         self.url = f"{s.api_base.rstrip('/')}/accounts/{s.account_id}/d1/database/{s.d1_database_id}/query"
-        self.http = requests.Session()
-        self.http.headers.update({"Authorization": f"Bearer {s.api_token}",
-                                  "User-Agent": f"compliq-inspection-studio/{__version__}"})
+        self._local = threading.local()      # one HTTP session (kept-alive connections) per thread
+
+    @property
+    def http(self) -> requests.Session:
+        session = getattr(self._local, "session", None)
+        if session is None:
+            session = self._local.session = requests.Session()
+            session.headers.update({"Authorization": f"Bearer {self.s.api_token}",
+                                    "User-Agent": f"compliq-inspection-studio/{__version__}"})
+        return session
 
     def _post(self, body: dict) -> list[dict]:
         last = None
@@ -247,6 +297,20 @@ class R2:
             raise self._explain(e) from None
         return json.loads(obj["Body"].read().decode("utf-8"))
 
+    def get_json_if_changed(self, key: str, etag: str | None) -> tuple[Any, str] | None:
+        """(the parsed JSON, its ETag) when the object differs from `etag`; None when it is still the same
+        (a conditional GET: an unchanged object is not downloaded again). A missing object gives (None, "")."""
+        try:
+            obj = self.s3.get_object(Bucket=self.bucket, Key=key, **({"IfNoneMatch": etag} if etag else {}))
+        except Exception as e:
+            code = getattr(e, "response", {}).get("Error", {}).get("Code")
+            if code in ("304", "NotModified"):
+                return None
+            if code in ("404", "NoSuchKey", "NotFound"):
+                return None, ""
+            raise self._explain(e) from None
+        return json.loads(obj["Body"].read().decode("utf-8")), str(obj.get("ETag") or "")
+
     def get_bytes(self, key: str) -> tuple[bytes, str] | None:
         """An object's bytes and content type, or None when it isn't there."""
         try:
@@ -274,7 +338,8 @@ class R2:
             while True:
                 kw = {"Bucket": self.bucket, "Prefix": prefix, **({"ContinuationToken": token} if token else {})}
                 page = self.s3.list_objects_v2(**kw)
-                out += [{"key": o["Key"], "size": o.get("Size", 0), "modified": o.get("LastModified")}
+                out += [{"key": o["Key"], "size": o.get("Size", 0), "modified": o.get("LastModified"),
+                         "etag": str(o.get("ETag") or "").strip('"')}
                         for o in page.get("Contents", [])]
                 if not page.get("IsTruncated"):
                     return out
@@ -448,6 +513,7 @@ class Cloud:
         self.d1 = D1(s)
         self._r2: R2 | None = None
         self._has_analysis: bool | None = None
+        self._fleet: dict[str, tuple[str, list[dict]]] = {}   # fleet file R2 key -> (ETag, its turbines)
 
     def has_analysis_status(self) -> bool:
         """Whether migration 0005 (formerly 0003; inspection_points.analysis_status) is on the database."""
@@ -467,6 +533,7 @@ class Cloud:
 
     # ---- connection -------------------------------------------------------
     def check(self) -> dict[str, Any]:
+        self._has_analysis = None            # checked again: a migration may have been applied since
         orgs = self.d1.query("SELECT COUNT(*) AS n FROM organizations")
         problems = []
         try:
@@ -576,8 +643,9 @@ class Cloud:
 
     def turbines(self, org_id: str) -> list[dict]:
         """The organization's turbines: those already in the database plus those in the dashboard's fleet.
-        Each comes with its current inspection (the newest publish, the dashboard's rule), that inspection's
-        findings by CAT, and any unfinished upload (a draft that was never published)."""
+        Each comes with its current inspection (the latest published one, the dashboard's rule), that inspection's
+        findings by CAT, and any unfinished upload (a draft that was never published). current_findings is the sum
+        of the CAT counts (filled in below), so the findings are read once."""
         not_analysed = ("(SELECT COUNT(*) FROM inspection_points p WHERE p.inspection_id = cur.id "
                         "AND p.analysis_status = 'not_analysed')" if self.has_analysis_status() else "0")
         rows = self.d1.query(
@@ -590,8 +658,7 @@ class Cloud:
                       cur.id AS current_id, cur.inspection_date AS current_date,
                       COALESCE(cur.published_at, cur.created_at) AS current_published_at,
                       cur.image_count AS current_photos,
-                      (SELECT COUNT(*) FROM detections d WHERE d.inspection_id = cur.id
-                         AND d.review_status != 'rejected') AS current_findings,
+                      NULL AS current_findings,
                       {CATS_SQL.format(insp="cur.id")} AS current_cats,
                       {not_analysed} AS current_not_analysed,
                       (SELECT json_group_array(json_object('id', i.id, 'inspection_date', i.inspection_date,
@@ -604,6 +671,7 @@ class Cloud:
         for r in rows:
             r = dict(r)
             r["blade_serials"] = json.loads(r.get("blade_serials") or "[]")
+            r["current_findings"] = _findings(r.get("current_cats"))
             r["current_cats"] = _cats(r.get("current_cats"))
             r["drafts"] = json.loads(r.get("drafts") or "[]")
             r.update(in_database=True, in_dashboard=False, d1_id=r.pop("id"))
@@ -643,28 +711,30 @@ class Cloud:
 
     def turbine_history(self, org_id: str, code: str, limit: int = 50) -> list[dict]:
         """A turbine's inspections in CompliQ, newest upload first: published ones and unfinished uploads.
-        The first published one is the current inspection on the dashboard."""
+        `current` marks the current inspection on the dashboard (the latest published one, CURRENT_SQL)."""
         not_analysed = ("(SELECT COUNT(*) FROM inspection_points p WHERE p.inspection_id = i.id "
                         "AND p.analysis_status = 'not_analysed')" if self.has_analysis_status() else "0")
         rows = self.d1.query(
             f"""SELECT i.id, i.inspection_date, CASE WHEN i.status = 'failed' THEN 'uploading' ELSE i.status END
                        AS status, i.image_count, i.created_at, i.published_at, i.approved_by,
-                       (SELECT COUNT(*) FROM detections d WHERE d.inspection_id = i.id
-                          AND d.review_status != 'rejected') AS findings,
                        {CATS_SQL.format(insp="i.id")} AS cats,
                        {not_analysed} AS not_analysed,
-                       {UPLOADED_BY_SQL} AS uploaded_by
+                       {UPLOADED_BY_SQL} AS uploaded_by,
+                       i.id = (SELECT j.id FROM inspections j JOIN turbines t1 ON t1.id = j.turbine_id
+                                WHERE t1.org_id = ? AND t1.code = ? AND j.status = 'published'
+                                ORDER BY j.inspection_date DESC, j.published_at DESC, j.id DESC LIMIT 1) AS is_current
                   FROM inspections i JOIN turbines t ON t.id = i.turbine_id
                  WHERE t.org_id = ? AND t.code = ? AND i.status IN ('uploading', 'failed', 'published')
                  ORDER BY COALESCE(i.published_at, i.created_at) DESC, i.inspection_date DESC, i.id DESC
-                 LIMIT ?""", [org_id, code, int(limit)])
-        out, seen_current = [], False
+                 LIMIT ?""", [org_id, code, org_id, code, int(limit)])
+        out = []
         for r in rows:
-            r = dict(r)
-            r["cats"] = _cats(r.get("cats"))
-            r["current"] = r["status"] == "published" and not seen_current
-            seen_current = seen_current or r["current"]
-            out.append(r)
+            out.append({"id": r["id"], "inspection_date": r["inspection_date"], "status": r["status"],
+                        "image_count": r["image_count"], "created_at": r["created_at"],
+                        "published_at": r["published_at"], "approved_by": r["approved_by"],
+                        "findings": _findings(r.get("cats")), "cats": _cats(r.get("cats")),
+                        "not_analysed": r["not_analysed"], "uploaded_by": r["uploaded_by"],
+                        "current": r["status"] == "published" and bool(r["is_current"])})
         return out
 
     def draft_for_discard(self, inspection_id: str, org_id: str) -> dict | None:
@@ -682,14 +752,26 @@ class Cloud:
         return dict(rows[0])
 
     def _dashboard_turbines(self, org_id: str) -> list[dict]:
+        """The turbines in the dashboard's saved fleet file. The file (up to megabytes) is kept per R2 key with its
+        ETag and downloaded again only when it changed (a conditional GET)."""
         rows = self.d1.query("SELECT r2_key FROM fleet_data WHERE org_id = ? AND key = 'reude_fleet_db'", [org_id])
         if not rows:
             return []
+        r2_key = rows[0]["r2_key"]
+        cached = self._fleet.get(r2_key)
         try:
-            data = self.r2.get_json(rows[0]["r2_key"])
+            fresh = self.r2.get_json_if_changed(r2_key, cached[0] if cached else None)
         except (CloudError, ValueError):
             return []
-        return list((data or {}).get("turbines") or [])
+        if fresh is None and cached:
+            return list(cached[1])
+        data, etag = fresh if fresh is not None else (None, "")
+        turbines = list((data or {}).get("turbines") or [])
+        if etag:
+            self._fleet[r2_key] = (etag, turbines)
+        else:
+            self._fleet.pop(r2_key, None)
+        return list(turbines)
 
     def ensure_turbine(self, org_id: str, t: dict, added_by: str | None) -> str:
         """Returns the database id of turbine t in org_id, adding it (and its three blade serials) if needed."""
@@ -723,9 +805,9 @@ class Cloud:
             bad = [p for i, p in serial_problems.items() if i not in have]      # only serials that get written
             if bad:
                 raise CloudError(f"Cannot save the blade serials of {code}: " + "; ".join(bad))
-            for i, s in enumerate(serials, start=1):
-                if i not in have and s:
-                    stmts.append(("INSERT INTO blades (turbine_id, blade, serial) VALUES (?, ?, ?)", [tid, i, s]))
+            stmts += _multi_row("INSERT INTO blades (turbine_id, blade, serial) VALUES ", "(?, ?, ?)",
+                                [[tid, i, s] for i, s in enumerate(serials, start=1) if i not in have and s],
+                                " ON CONFLICT (turbine_id, blade) DO NOTHING")
             stmts.append(("UPDATE turbines SET blade_length_m = COALESCE(blade_length_m, ?) WHERE id = ?",
                           [length, tid]))
             self.d1.batch(stmts)
@@ -736,13 +818,14 @@ class Cloud:
         stmts.append((
             """INSERT INTO turbines (id, org_id, code, name, site, state, latitude, longitude, manufacturer, model,
                  blade_length_m, rotor_diameter_m, hub_height_m, rated_power_mw, commissioned_year, added_by)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING""",
             [tid, org_id, code, t.get("name") or code, t.get("site") or None, t.get("state") or None,
              _num(t.get("latitude")), _num(t.get("longitude")), t.get("manufacturer") or None, t.get("model") or None,
              length, _num(t.get("rotor_diameter_m")), _num(t.get("hub_height_m")), _num(t.get("rated_power_mw")),
              int(_num(t.get("commissioned_year"))) if _num(t.get("commissioned_year")) else None, added_by]))
-        for i, s in enumerate(serials, start=1):
-            stmts.append(("INSERT INTO blades (turbine_id, blade, serial) VALUES (?, ?, ?)", [tid, i, s]))
+        stmts += _multi_row("INSERT INTO blades (turbine_id, blade, serial) VALUES ", "(?, ?, ?)",
+                            [[tid, i, s] for i, s in enumerate(serials, start=1)],
+                            " ON CONFLICT (turbine_id, blade) DO NOTHING")   # safe to repeat: a new turbine id
         self.d1.batch(stmts)
         return tid
 
@@ -780,27 +863,34 @@ class Cloud:
         emit({"phase": "turbine", "message": f"Checking turbine {turbine['code']}"})
         turbine_id = self.ensure_turbine(org_id, turbine, approved_by)
         # A row that is not published yet is either a draft from the upload-first flow or an earlier attempt that
-        # stopped half-way. Either way it is kept (admins see it as In progress) and its points are rewritten.
+        # stopped half-way. Either way it is kept (admins see it as In progress) and its points are brought up to
+        # date: only points that differ are written, and its findings are written again.
         draft = bool(existing)
 
-        # 1. images first, so the inspection is never visible without its photos
+        # 1. images first, so the inspection is never visible without its photos. One listing of the inspection's
+        #    folder says what is there: a photo whose ETag (the MD5 of a single-part upload) matches the file is
+        #    skipped, a missing one is sent without asking R2 first, any other is checked by its sha256 as before.
         sha = {f["path"]: f["sha256"] for f in manifest["files"]}
         todo = [r for r in records if r["status"] == "inspected"]
         key = lambda code: r2_image_key(org_id, iid, code)   # noqa: E731 - same layout as the Worker
         sent = skipped = 0
         lock = threading.Lock()
         emit({"phase": "images", "done": 0, "total": len(todo), "message": f"Sending {len(todo)} images"})
+        in_r2 = {o["key"]: o["etag"] for o in self.r2.list_objects(f"org/{org_id}/insp/{iid}/")}
 
         def one(rec: dict) -> None:
             nonlocal sent, skipped
             if cancel.is_set():
                 raise CloudError("Upload cancelled. Upload again to continue; images already sent are skipped.")
             code, want = rec["position_code"], sha[rec["image"]]
-            if self.r2.sha_of(key(code)) == want:
+            data = (pkg / rec["image"]).read_bytes()
+            k = key(code)
+            if k in in_r2 and (in_r2[k] == hashlib.md5(data, usedforsecurity=False).hexdigest()
+                               or self.r2.sha_of(k) == want):
                 with lock:
                     skipped += 1
             else:
-                self.r2.put(key(code), (pkg / rec["image"]).read_bytes(), want)
+                self.r2.put(k, data, want)
                 with lock:
                     sent += 1
             with lock:
@@ -817,12 +907,39 @@ class Cloud:
         if errors:
             raise CloudError(errors[0] if cancel.is_set() else f"{len(errors)} images failed to upload", errors[:10])
 
-        # 2. rows, in batches; the inspection stays 'uploading' (hidden from viewers) until the last batch
+        # 2. rows, in batches; the inspection stays 'uploading' (hidden from viewers) until the last batch.
+        #    Several rows per INSERT, and every statement is safe to run twice (a batch is sent again when
+        #    Cloudflare did not answer, though it may have run it).
         emit({"phase": "database", "message": "Writing the findings to the database"})
         head = [iid, org_id, turbine_id, manifest["inspection_date"], manifest["status"], manifest["schema_version"],
                 manifest["model_name"], manifest["model_version"], manifest.get("source_video"),
                 manifest["expected_point_count"], manifest["image_count"], manifest["detection_count"],
                 approved_by, approved_at, f"inspection-studio {__version__}"]
+        point_cols = ["inspection_id", "position_code", "component", "blade", "side", "point", "zone", "distance_m",
+                      "frame_timestamp_ms", "captured_at", "drone_altitude_m", "status", "reason", "image_key",
+                      "image_sha256", "image_width", "image_height", "image_uploaded", "mm_per_px",
+                      "detection_count", "max_severity"] + (["analysis_status"] if with_status else [])
+        points: list[list[Any]] = []
+        dets: list[list[Any]] = []
+        for rec in records:
+            component = rec.get("component", "blade")
+            inspected = rec["status"] == "inspected"
+            rec_dets = rec.get("detections") or []
+            points.append(
+                [iid, rec["position_code"], component, rec.get("blade"), rec.get("side"),
+                 rec.get("point") if component == "blade" else rec.get("seq"), rec.get("zone"),
+                 rec.get("distance_m"), rec.get("frame_timestamp_ms"), rec.get("captured_at"),
+                 rec.get("drone_altitude_m"), rec["status"], rec.get("reason"),
+                 key(rec["position_code"]) if inspected else None, sha.get(rec["image"]) if inspected else None,
+                 rec.get("image_width"), rec.get("image_height"), 1 if inspected else 0, rec.get("mm_per_px"),
+                 len(rec_dets), max((d["severity_suggested"] for d in rec_dets), default=None)]
+                + ([analysis_status_of(rec)] if with_status else []))
+            for d in rec_dets:
+                b = d["bbox"]
+                dets.append([d["detection_id"], d["class"], d["confidence"], b["x_min"], b["y_min"], b["x_max"],
+                             b["y_max"], d.get("length_mm"), d.get("width_mm"), d["severity_suggested"],
+                             d.get("severity_reason"), "reviewer" if d.get("source") == "reviewer" else "model",
+                             rec["position_code"]])
         stmts: list[tuple[str, list[Any]]]
         if draft:
             # only a draft that is still a draft: a publish or a discard on another laptop may have happened while
@@ -834,66 +951,68 @@ class Cloud:
                    WHERE id = ? AND status = 'uploading' RETURNING id""", head[1:] + [iid])
             if not claimed:
                 return self._not_a_draft_any_more(iid, org_id, manifest, emit)
-            stmts = [("DELETE FROM inspection_points WHERE inspection_id = ? AND EXISTS (SELECT 1 FROM inspections "
-                      "WHERE id = ? AND status = 'uploading')", [iid, iid])]   # cascades to old detections
+            # Only what changed is rewritten: the findings of an earlier attempt go, points no longer in the package
+            # go, unchanged points stay as they are. Each DELETE runs only while the row is still a draft.
+            still_draft = " AND EXISTS (SELECT 1 FROM inspections WHERE id = ? AND status = 'uploading')"
+            have = {r["position_code"]: r for r in self.d1.query(
+                f"SELECT id, {', '.join(point_cols[1:])} FROM inspection_points WHERE inspection_id = ?", [iid])}
+            codes = {p[1] for p in points}
+            stmts = [("DELETE FROM detections WHERE inspection_id = ?" + still_draft, [iid, iid])]
+            stmts += _multi_row("DELETE FROM inspection_points WHERE id IN (", "?",     # points no longer there
+                                [[r["id"]] for c, r in have.items() if c not in codes], ")" + still_draft,
+                                fixed=[iid])
+            points = [p for p in points if not (p[1] in have and all(
+                _same_value(have[p[1]].get(c), v) for c, v in zip(point_cols[1:], p[1:])))]
         else:
             stmts = [(
                 """INSERT INTO inspections (id, org_id, turbine_id, inspection_date, status, package_status,
                      schema_version, model_name, model_version, source_video, expected_points, image_count,
                      detection_count, approved_by, approved_at, upload_tool)
-                   VALUES (?, ?, ?, ?, 'uploading', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", head)]
-        for rec in records:
-            component = rec.get("component", "blade")
-            inspected = rec["status"] == "inspected"
-            dets = rec.get("detections") or []
-            stmts.append((
-                """INSERT INTO inspection_points (inspection_id, position_code, component, blade, side, point, zone,
-                     distance_m, frame_timestamp_ms, captured_at, drone_altitude_m, status, reason, image_key,
-                     image_sha256, image_width, image_height, image_uploaded, mm_per_px, detection_count, max_severity"""
-                + (", analysis_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                   if with_status else ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
-                [iid, rec["position_code"], component, rec.get("blade"), rec.get("side"),
-                 rec.get("point") if component == "blade" else rec.get("seq"), rec.get("zone"),
-                 rec.get("distance_m"), rec.get("frame_timestamp_ms"), rec.get("captured_at"),
-                 rec.get("drone_altitude_m"), rec["status"], rec.get("reason"),
-                 key(rec["position_code"]) if inspected else None, sha.get(rec["image"]) if inspected else None,
-                 rec.get("image_width"), rec.get("image_height"), 1 if inspected else 0, rec.get("mm_per_px"),
-                 len(dets), max((d["severity_suggested"] for d in dets), default=None)]
-                + ([analysis_status_of(rec)] if with_status else [])))
-            for d in dets:
-                b = d["bbox"]
-                stmts.append((
-                    """INSERT INTO detections (id, point_id, inspection_id, class, confidence, x_min, y_min, x_max,
-                         y_max, length_mm, width_mm, severity_suggested, severity_reason, source)
-                       SELECT ?, id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM inspection_points
-                        WHERE inspection_id = ? AND position_code = ?""",
-                    [d["detection_id"], iid, d["class"], d["confidence"], b["x_min"], b["y_min"], b["x_max"],
-                     b["y_max"], d.get("length_mm"), d.get("width_mm"), d["severity_suggested"],
-                     d.get("severity_reason"), "reviewer" if d.get("source") == "reviewer" else "model",
-                     iid, rec["position_code"]]))
+                   VALUES (?, ?, ?, ?, 'uploading', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT (id) DO NOTHING""", head)]
+        stmts += _multi_row(
+            f"INSERT INTO inspection_points ({', '.join(point_cols)}) VALUES ",
+            "(" + ", ".join("?" * len(point_cols)) + ")", points,
+            " ON CONFLICT (inspection_id, position_code) DO UPDATE SET "
+            + ", ".join(f"{c} = excluded.{c}" for c in point_cols[2:]))
+        stmts += _multi_row(
+            """INSERT INTO detections (id, point_id, inspection_id, class, confidence, x_min, y_min, x_max, y_max,
+                 length_mm, width_mm, severity_suggested, severity_reason, source)
+               SELECT v.column2, p.id, p.inspection_id, v.column3, v.column4, v.column5, v.column6, v.column7,
+                      v.column8, v.column9, v.column10, v.column11, v.column12, v.column13
+                 FROM (VALUES """,
+            "({seq}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", dets,
+            """) v JOIN inspection_points p ON p.inspection_id = ? AND p.position_code = v.column14
+                WHERE NOT EXISTS (SELECT 1 FROM detections d WHERE d.id = v.column2 AND d.inspection_id = ?)
+                ORDER BY v.column1""", fixed=[iid, iid])
         try:
             for i in range(0, len(stmts), BATCH_SIZE):
                 if cancel.is_set():
                     raise CloudError("Upload cancelled before publishing. Upload again to finish.")
                 self.d1.batch(stmts[i:i + BATCH_SIZE])
                 emit({"phase": "database", "done": min(i + BATCH_SIZE, len(stmts)), "total": len(stmts)})
-            # 3. trend + publish: from here on the dashboard shows it to everyone in the organization
+            # 3. trend + publish: from here on the dashboard shows it to everyone in the organization. The event is
+            #    logged and the status changed only by the run that publishes it, so a repeated batch does nothing.
             emit({"phase": "publishing", "message": "Publishing"})
-            # only a row that is still 'uploading' becomes published (a discard may have started meanwhile), and
-            # the activity line is only written when this publish did it
+            # Only a row that is still 'uploading' becomes published (a discard may have started meanwhile). The
+            # activity line comes first, in the same transaction and on the same condition, so only the run that
+            # publishes writes it, and a batch sent twice logs it once.
             published_at = _now()
             done = self.d1.batch([
-                (TREND_SQL, [turbine_id, manifest["inspection_date"], iid]),
-                ("UPDATE inspections SET status = 'published', published_at = ? WHERE id = ? AND status = 'uploading' "
-                 "RETURNING id", [published_at, iid]),
+                self._trend_statement(turbine_id, iid, manifest["inspection_date"]),
                 ("INSERT INTO activity_events (org_id, user_id, sector, type, detail_json) SELECT ?, NULL, 'wind', "
                  "'inspection_published', ? WHERE EXISTS (SELECT 1 FROM inspections WHERE id = ? "
-                 "AND status = 'published' AND published_at = ?)",
+                 "AND status = 'uploading')",
                  [org_id, json.dumps({"inspection_id": iid, "turbine": manifest["turbine_code"],
-                                      "approved_by": approved_by, "tool": f"inspection-studio {__version__}"}),
-                  iid, published_at]),
+                                      "approved_by": approved_by, "tool": f"inspection-studio {__version__}"}), iid]),
+                ("UPDATE inspections SET status = 'published', published_at = ? WHERE id = ? AND status = 'uploading' "
+                 "RETURNING id", [published_at, iid]),
             ])
-            claimed = len(done) > 1 and bool(done[1])
+            claimed = len(done) > 2 and bool(done[2])
+            if not claimed:   # this run's own publish, sent again because Cloudflare's answer was lost
+                again = self.d1.query("SELECT status, published_at FROM inspections WHERE id = ?", [iid])
+                claimed = bool(again) and again[0]["status"] == "published" \
+                    and again[0]["published_at"] == published_at
         except CloudError as e:
             if not draft:   # a new row is removed again; a draft stays a draft and Publish can be repeated
                 try:
@@ -910,6 +1029,16 @@ class Cloud:
                   "from_draft": draft,
                   "turbine_code": manifest["turbine_code"], "images_sent": sent, "images_already_there": skipped,
                   "detections": manifest["detection_count"], "finished_at": _now()}
+        # Published: the turbine's later inspections may now compare with this one
+        trends_error = self._recompute_trends_safely(turbine_id, skip=iid)
+        if trends_error:
+            result["trends_error"] = trends_error
+        # Photos dropped in review (the point is no longer inspected, so no row points at them) leave R2. Only
+        # those exact keys of this inspection; a failure just leaves them, as before.
+        dropped = [key(r["position_code"]) for r in records
+                   if r["status"] != "inspected" and key(r["position_code"]) in in_r2]
+        if dropped:
+            self.r2.delete_many(dropped)
         emit({"phase": "done", **result})
         return result
 
@@ -923,6 +1052,39 @@ class Cloud:
                     "org_id": org_id, "turbine_code": manifest["turbine_code"], "images_sent": 0,
                     "images_already_there": manifest["image_count"]}
         raise CloudError(DISCARDING)
+
+    # ---- trend labels ---------------------------------------------------------
+    def _trend_statement(self, turbine_id: str, inspection_id: str, inspection_date: str) -> tuple[str, list[Any]]:
+        """The UPDATE that labels an inspection's findings new / stable / worsening against the turbine's
+        previous published inspection, which is looked up here once."""
+        prev = self.d1.query(PREV_SQL, [turbine_id, inspection_id, inspection_date])
+        if not prev:
+            return TREND_NEW_SQL, [inspection_id]
+        return TREND_SQL, [prev[0]["id"], inspection_id]
+
+    def recompute_trends(self, turbine_id: str, skip: str | None = None) -> int:
+        """Labels the findings of every published inspection of the turbine again, oldest first, after a publish
+        or a delete changed which inspection comes before which (skip: one just labelled). Returns how many."""
+        rows = self.d1.query(
+            """SELECT x.id, (SELECT p.id FROM inspections p WHERE p.turbine_id = x.turbine_id AND p.status = 'published'
+                               AND p.id != x.id AND p.inspection_date < x.inspection_date
+                             ORDER BY p.inspection_date DESC, p.published_at DESC, p.id DESC LIMIT 1) AS prev
+                 FROM inspections x WHERE x.turbine_id = ? AND x.status = 'published'
+                ORDER BY x.inspection_date, x.published_at, x.id""", [turbine_id])
+        stmts = [(TREND_SQL, [r["prev"], r["id"]]) if r["prev"] else (TREND_NEW_SQL, [r["id"]])
+                 for r in rows if r["id"] != skip]
+        for i in range(0, len(stmts), BATCH_SIZE):
+            self.d1.batch(stmts[i:i + BATCH_SIZE])
+        return len(stmts)
+
+    def _recompute_trends_safely(self, turbine_id: str, skip: str | None = None) -> str | None:
+        """recompute_trends after a publish or delete that already happened: a failure must not report that
+        publish or delete as failed, so it is returned as a message instead."""
+        try:
+            self.recompute_trends(turbine_id, skip)
+        except CloudError as e:
+            return f"Trend labels of this turbine's other inspections were not updated: {e}"
+        return None
 
     # ---- upload-first drafts --------------------------------------------------
     def inspection_row(self, inspection_id: str) -> dict | None:
@@ -963,16 +1125,21 @@ class Cloud:
             stmts.append(("DELETE FROM inspection_points WHERE inspection_id = ? AND EXISTS (SELECT 1 FROM "
                           "inspections WHERE id = ? AND status = 'uploading')", [inspection_id, inspection_id]))
         else:
+            # the upload is logged with the new row, and only if the row is not there yet, so that a repeated batch
+            # (sent again when Cloudflare did not answer) neither fails nor logs it twice
+            stmts.append(("INSERT INTO activity_events (org_id, user_id, sector, type, detail_json) SELECT ?, NULL, "
+                          "'wind', 'inspection_uploaded', ? WHERE NOT EXISTS (SELECT 1 FROM inspections WHERE id = ?)",
+                          [org_id, json.dumps({"inspection_id": inspection_id, "turbine": turbine_code, "by": by,
+                                               "images": len(images),
+                                               "tool": f"inspection-studio {__version__}"}), inspection_id]))
             stmts.append(("""INSERT INTO inspections (id, org_id, turbine_id, inspection_date, status, package_status,
                                schema_version, model_name, model_version, source_video, expected_points, image_count,
                                detection_count, upload_tool)
-                             VALUES (?, ?, ?, ?, 'uploading', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                             VALUES (?, ?, ?, ?, 'uploading', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                             ON CONFLICT (id) DO NOTHING""",
                           [inspection_id, org_id, turbine_id] + common))
         with_status = self.has_analysis_status()   # draft photos are 'not_analysed' until the findings are published
-        sql = ("""INSERT INTO inspection_points (inspection_id, position_code, component, blade, side, point, zone,
-                   distance_m, status, reason, image_key, image_sha256, image_width, image_height, image_uploaded,
-                   detection_count""" + (", analysis_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)"
-                                         if with_status else ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)"))
+        points: list[list[Any]] = []
         for code in sorted(set(images) | set(unavailable)):
             img = images.get(code)
             blade = parse_blade_code(code)
@@ -983,19 +1150,20 @@ class Cloud:
                 comp, seq = parse_component_code(code)  # type: ignore[misc]
                 where = [comp, None, None, seq, None, None]
             if img:
-                stmts.append((sql, [inspection_id, code] + where + ["inspected", None, img["key"], img["sha256"],
-                                                                  img["width"], img["height"], 1]
-                              + (["not_analysed"] if with_status else [])))
+                points.append([inspection_id, code] + where + ["inspected", None, img["key"], img["sha256"],
+                                                              img["width"], img["height"], 1]
+                              + (["not_analysed"] if with_status else []))
             else:
-                stmts.append((sql, [inspection_id, code] + where + ["unavailable", unavailable[code], None, None,
-                                                                  None, None, 0]
-                              + (["unavailable"] if with_status else [])))
-        if not row:
-            stmts.append(("INSERT INTO activity_events (org_id, user_id, sector, type, detail_json) VALUES "
-                          "(?, NULL, 'wind', 'inspection_uploaded', ?)",
-                          [org_id, json.dumps({"inspection_id": inspection_id, "turbine": turbine_code, "by": by,
-                                               "images": len(images),
-                                               "tool": f"inspection-studio {__version__}"})]))
+                points.append([inspection_id, code] + where + ["unavailable", unavailable[code], None, None,
+                                                              None, None, 0]
+                              + (["unavailable"] if with_status else []))
+        # several points per INSERT; a point already there can only come from this same write sent again
+        stmts += _multi_row(
+            """INSERT INTO inspection_points (inspection_id, position_code, component, blade, side, point, zone,
+                 distance_m, status, reason, image_key, image_sha256, image_width, image_height, image_uploaded,
+                 detection_count""" + (", analysis_status) VALUES " if with_status else ") VALUES "),
+            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0" + (", ?)" if with_status else ")"), points,
+            " ON CONFLICT (inspection_id, position_code) DO NOTHING")
         for i in range(0, len(stmts), BATCH_SIZE):
             self.d1.batch(stmts[i:i + BATCH_SIZE])
 
@@ -1041,7 +1209,7 @@ class Cloud:
         emit = progress or (lambda _e: None)
         rows = self.d1.query("UPDATE inspections SET status = 'failed' WHERE id = ?"
                              + (" AND status IN ('uploading', 'failed')" if draft_only else "")
-                             + " RETURNING org_id", [inspection_id])
+                             + " RETURNING org_id, turbine_id, published_at", [inspection_id])
         if not rows:
             row = self.inspection_row(inspection_id)
             if row and row["status"] == "published":
@@ -1064,14 +1232,21 @@ class Cloud:
             raise CloudError(f"{len(failed)} of {len(keys_sorted)} photos could not be deleted, so the inspection was "
                              "kept in CompliQ. Try again.", failed[:10])
         emit({"phase": "database", "message": "Removing the inspection from CompliQ"})
-        self.d1.batch([   # the DELETE cascades to points, detections, reviews
+        self.d1.batch([   # the event first, only while the row is there, so a repeated batch logs it once
+            ("INSERT INTO activity_events (org_id, user_id, sector, type, detail_json) SELECT ?, NULL, 'wind', "
+             "'inspection_deleted', ? WHERE EXISTS (SELECT 1 FROM inspections WHERE id = ? AND status != 'published')",
+             [org_id, json.dumps({"inspection_id": inspection_id, "by": by, "tool": f"inspection-studio {__version__}"}),
+              inspection_id]),
+            # cascades to points, detections, reviews
             ("DELETE FROM inspections WHERE id = ? AND status != 'published'", [inspection_id]),
-            ("INSERT INTO activity_events (org_id, user_id, sector, type, detail_json) VALUES (?, NULL, 'wind', "
-             "'inspection_deleted', ?)",
-             [org_id, json.dumps({"inspection_id": inspection_id, "by": by, "tool": f"inspection-studio {__version__}"})]),
         ])
-        return {"deleted": True, "inspection_id": inspection_id, "images_deleted": len(keys_sorted),
-                "image_errors": [], "at": _now()}
+        result = {"deleted": True, "inspection_id": inspection_id, "images_deleted": len(keys_sorted),
+                  "image_errors": [], "at": _now()}
+        if rows[0]["published_at"]:   # it was published (drafts never are): later inspections compare anew
+            trends_error = self._recompute_trends_safely(rows[0]["turbine_id"])
+            if trends_error:
+                result["trends_error"] = trends_error
+        return result
 
     # ---- photos left behind ----------------------------------------------------
     def leftovers(self, org_id: str) -> list[dict[str, Any]]:

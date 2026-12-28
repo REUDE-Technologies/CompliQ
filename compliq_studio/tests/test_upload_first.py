@@ -281,3 +281,66 @@ def test_a_publish_that_lands_first_is_never_deleted_by_a_discard(cfg, sample_di
         q(db, "SELECT status FROM inspections WHERE id = ?", iid)) if e.get("done") else None)
     assert statuses and all(s in ([("failed",)], []) for s in statuses)
     assert q(db, "SELECT COUNT(*) FROM inspections") == [(0,)]
+
+
+def test_publish_of_a_draft_sends_no_head_rewrites_only_changes_and_removes_dropped_photos(cfg, sample_dir, fake_cloud):
+    """A new inspection ID is uploaded without asking R2 first; publishing the draft finds the photos with one
+    listing, keeps the draft's point rows (updating them in place) and removes a photo dropped in review."""
+    from compliq_studio.review import apply_action
+
+    cs, app, db = fake_cloud
+    cloud = Cloud(cs)
+    res = ingest_inspection(req(sample_dir), cfg, cloud)
+    assert app.state.r2_heads == 0 and res["images_sent"] == 258
+    iid, key = res["inspection_id"], res["workspace"]
+    ids_before = dict(q(db, "SELECT position_code, id FROM inspection_points WHERE inspection_id = ?", iid))
+    run_inspection(demo_request(sample_dir), cfg)
+    ws = Workspace(cfg.output_dir, key)
+    apply_action(ws, cfg, "B1-SS-02", "fail", by="SK", reason="blurred")
+    bulk_approve(ws, "SK", only_clean=False)
+    approve_package(ws, cfg, "SK")
+    puts = app.state.r2_puts
+    out = cloud.upload(ws.package_dir, "org-acme", TURBINE, "SK", None)
+    assert out["from_draft"] and out["images_sent"] == 0 and out["images_already_there"] == 257
+    assert app.state.r2_heads == 0 and app.state.r2_puts == puts
+    assert dict(q(db, "SELECT position_code, id FROM inspection_points WHERE inspection_id = ?", iid)) == ids_before
+    assert q(db, "SELECT status, image_key, reason FROM inspection_points WHERE position_code = 'B1-SS-02'") == \
+        [("failed", None, "blurred")]
+    left = cloud.r2.list_keys(f"org/org-acme/insp/{iid}/")
+    assert len(left) == 257 and f"org/org-acme/insp/{iid}/B1-SS-02.webp" not in left
+    assert q(db, "SELECT COUNT(*) FROM inspection_points WHERE inspection_id = ? AND image_key IS NOT NULL", iid) \
+        == [(257,)]
+
+
+def test_batches_sent_twice_change_nothing(cfg, sample_dir, fake_cloud, monkeypatch):
+    """Cloudflare may run a batch whose answer never arrives; the Studio then sends it again. Every write must
+    give the same result when it runs twice."""
+    from compliq_studio import cloud as cloud_mod
+
+    cs, app, db = fake_cloud
+    real = cloud_mod.D1._post
+
+    def twice(self, body):
+        real(self, body)
+        return real(self, body)
+
+    monkeypatch.setattr(cloud_mod.D1, "_post", twice)
+    cloud = Cloud(cs)
+    res = ingest_inspection(req(sample_dir), cfg, cloud)
+    iid = res["inspection_id"]
+    assert q(db, "SELECT COUNT(*) FROM inspection_points WHERE inspection_id = ?", iid) == [(258,)]
+    assert q(db, "SELECT code FROM turbines") == [("WTG-001",)] and q(db, "SELECT COUNT(*) FROM blades") == [(3,)]
+    run = run_inspection(demo_request(sample_dir), cfg)
+    ws = Workspace(cfg.output_dir, res["workspace"])
+    bulk_approve(ws, "SK", only_clean=False)
+    approve_package(ws, cfg, "SK")
+    out = cloud.upload(ws.package_dir, "org-acme", TURBINE, "SK", None)
+    assert out["status"] == "published"
+    assert q(db, "SELECT COUNT(*) FROM detections") == [(run["detections"],)]
+    assert q(db, "SELECT COUNT(*) FROM inspection_points") == [(258,)]
+    assert [r[0] for r in q(db, "SELECT type FROM activity_events ORDER BY id")] == ["inspection_uploaded",
+                                                                                     "inspection_published"]
+    cloud.delete(iid, "SK")
+    assert q(db, "SELECT COUNT(*) FROM inspections") == [(0,)]
+    assert [r[0] for r in q(db, "SELECT type FROM activity_events ORDER BY id")] == [
+        "inspection_uploaded", "inspection_published", "inspection_deleted"]

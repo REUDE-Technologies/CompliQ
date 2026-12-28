@@ -112,6 +112,7 @@ def ingest_inspection(req: IngestRequest, cfg: Config, cloud: Cloud, progress: P
     if old_ingest.get("state") == "discarded":
         old_ingest = {}
     iid = (previous or {}).get("inspection_id") or str(ULID())
+    new_id = iid != (previous or {}).get("inspection_id")     # nothing can be in R2 under a new ID yet
     if old_ingest.get("org_id") and old_ingest["org_id"] != req.org_id:
         raise RunError(f"{key} was uploaded to {old_ingest.get('org_name') or 'another organization'}. Discard that "
                        "draft first, or start a new inspection.")
@@ -165,7 +166,7 @@ def ingest_inspection(req: IngestRequest, cfg: Config, cloud: Cloud, progress: P
             info = export_webp(img, path, int(exp.get("long_edge", 1600)), int(exp.get("webp_quality", 80)),
                                int(exp.get("max_image_bytes", 2_000_000)))
         r2_key = r2_image_key(req.org_id, iid, it.code)
-        if cloud.r2.sha_of(r2_key) == info["sha256"]:
+        if not new_id and cloud.r2.sha_of(r2_key) == info["sha256"]:
             was_there = True
         else:
             cloud.r2.put(r2_key, path.read_bytes(), info["sha256"])

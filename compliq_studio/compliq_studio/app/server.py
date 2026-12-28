@@ -127,7 +127,8 @@ def public_settings(settings: dict) -> dict:
 def create_app(root: str | os.PathLike | None = None) -> FastAPI:
     app = FastAPI(title="CompliQ Inspection Studio", version=__version__, docs_url=None, redoc_url=None)
     jobs = JobManager()
-    state: dict[str, Any] = {"cfg": load_config(root), "cfg_error": None}
+    state: dict[str, Any] = {"cfg": load_config(root), "cfg_error": None, "cloud": None,
+                             "cloud_lock": threading.Lock()}
 
     def _cfg_files_sig(c: Config) -> tuple:
         out = []
@@ -250,8 +251,14 @@ def create_app(root: str | os.PathLike | None = None) -> FastAPI:
 
     # ---- CompliQ (Cloudflare) -----------------------------------------------------
     def cloud() -> Cloud:
+        """One cloud client for the app (its connections, schema checks and fleet file are reused), made again
+        when the Cloudflare settings change."""
         try:
-            return Cloud(CloudSettings.from_config(cfg()))
+            settings = CloudSettings.from_config(cfg())
+            with state["cloud_lock"]:
+                if state.get("cloud") is None or state["cloud"].s != settings:
+                    state["cloud"] = Cloud(settings)
+                return state["cloud"]
         except CloudError as e:
             raise HTTPException(400, str(e)) from None
 
@@ -774,7 +781,8 @@ def create_app(root: str | os.PathLike | None = None) -> FastAPI:
             ws.write("inspection", insp)
             ws.log(f"published to CompliQ ({body.get('org_name')}, {turbine.get('code')}): "
                    f"{result['images_sent']} images sent, {result['images_already_there']} already there"
-                   + (", findings added to the draft" if result.get("from_draft") else ""))
+                   + (", findings added to the draft" if result.get("from_draft") else "")
+                   + (f"; {result['trends_error']}" if result.get("trends_error") else ""))
             return result
 
         return jobs.start("publish", f"Publish {key}", work, key)

@@ -52,6 +52,9 @@ def create_app(db_path: str | Path, r2_dir: str | Path, token: str = "test-token
     lock = threading.Lock()
     app.state.d1_calls = 0
     app.state.r2_puts = 0
+    app.state.r2_gets = 0
+    app.state.r2_not_modified = 0
+    app.state.r2_heads = 0
 
     def run(statements: list[dict]) -> list[dict]:
         con = sqlite3.connect(db_path, isolation_level=None, timeout=30)
@@ -123,6 +126,7 @@ def create_app(db_path: str | Path, r2_dir: str | Path, token: str = "test-token
             return ts.strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
         items = "".join(f"<Contents><Key>{escape(k)}</Key><LastModified>{modified(k)}</LastModified>"
+                        f"<ETag>&quot;{hashlib.md5((r2 / k).read_bytes()).hexdigest()}&quot;</ETag>"
                         f"<Size>{(r2 / k).stat().st_size}</Size></Contents>" for k in keys)
         folders = "".join(f"<CommonPrefixes><Prefix>{escape(cp)}</Prefix></CommonPrefixes>" for cp in common)
         body = (f"<?xml version='1.0' encoding='UTF-8'?><ListBucketResult><Name>{bucket}</Name><Prefix>{escape(prefix)}"
@@ -151,6 +155,8 @@ def create_app(db_path: str | Path, r2_dir: str | Path, token: str = "test-token
                 if p.exists():
                     p.unlink()
             return Response(status_code=204)
+        if request.method == "HEAD":
+            app.state.r2_heads += 1
         if not path.exists():
             return Response(status_code=404) if request.method == "HEAD" else _s3_error("NoSuchKey", 404)
         info = json.loads(meta_path(key).read_text()) if meta_path(key).exists() else {"meta": {}, "type": "application/octet-stream"}
@@ -160,6 +166,10 @@ def create_app(db_path: str | Path, r2_dir: str | Path, token: str = "test-token
         headers.update({f"x-amz-meta-{k}": v for k, v in info["meta"].items()})
         if request.method == "HEAD":
             return Response(status_code=200, headers=headers)
+        app.state.r2_gets += 1
+        if request.headers.get("if-none-match") == headers["ETag"]:      # conditional GET, as S3 / R2 answer it
+            app.state.r2_not_modified += 1
+            return Response(status_code=304, headers={"ETag": headers["ETag"]})
         return Response(data, headers=headers)
 
     return app
