@@ -1064,7 +1064,10 @@ async function generatePDFReport() {
           }
         }
       };
-      await Promise.all(Array.from({ length: Math.min(RG_PHOTO_POOL, jobs.length) }, worker));
+      // Wait for every worker to stop (none is left writing into art / STATION_ASPECT), then report the first error.
+      const ends = await Promise.allSettled(Array.from({ length: Math.min(RG_PHOTO_POOL, jobs.length) }, worker));
+      const failed = ends.find(e => e.status === 'rejected');
+      if (failed) throw failed.reason;
     }
 
     progress('Building PDF…');

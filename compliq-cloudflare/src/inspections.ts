@@ -46,7 +46,8 @@ const visible = (_u: User, i: InspectionRow | null) => !!i && i.status === "publ
 // Global admin sees every organization (or one with ?org_id=); everyone else only their own.
 const orgScope = (c: C, u: User) => (isGlobalAdmin(u) ? c.req.query("org_id") ?? null : u.org_id);
 // The one definition of a turbine's latest inspection (INSTRUCTIONS.md): newest inspection date, then newest publish,
-// then id, so a tie always picks the same row. Matches idx_inspections_latest and the Studio's CURRENT_SQL.
+// then id, so a tie always picks the same row. Matches idx_inspections_latest. The Studio (cloud.py LATEST_ORDER /
+// CURRENT_SQL) must use the same order: change both together.
 const LATEST_ORDER = "inspection_date DESC, published_at DESC, id DESC";
 const LATEST = `(SELECT id FROM inspections WHERE turbine_id = t.id AND status = 'published'
                   ORDER BY ${LATEST_ORDER} LIMIT 1)`;
@@ -149,15 +150,13 @@ inspections.get("/turbines/:id", async (c) => {
 inspections.get("/turbines/:id/inspections", async (c) => {
   const u = c.get("user");
   const org = orgScope(c, u);
-  // worst_cat: the points' stored worst CAT (inspection_points.max_severity, kept current by the review PATCH below),
-  // one index read per inspection. Rows without it (written before it was kept, or no findings) fall back to
-  // reading that inspection's findings, which gives the same value.
+  // worst_cat is read from the findings, not from inspection_points.max_severity / detection_count: older rows can
+  // have those unset (NULL / 0) on points that do have findings, and a review then sets only the reviewed point.
   const { results } = await c.env.DB.prepare(
     `SELECT i.id, i.inspection_date, i.status, i.package_status, i.model_name, i.model_version, i.image_count,
             i.detection_count, i.published_at,
-            COALESCE((SELECT MAX(p.max_severity) FROM inspection_points p WHERE p.inspection_id = i.id),
-                     (SELECT MAX(COALESCE(d.severity, d.severity_suggested)) FROM detections d
-                       WHERE d.inspection_id = i.id AND d.review_status != 'rejected')) AS worst_cat
+            (SELECT MAX(COALESCE(d.severity, d.severity_suggested)) FROM detections d
+              WHERE d.inspection_id = i.id AND d.review_status != 'rejected') AS worst_cat
        FROM inspections i JOIN turbines t ON t.id = i.turbine_id
       WHERE i.turbine_id = ? AND (? IS NULL OR t.org_id = ?) AND i.status = 'published'
       ORDER BY i.inspection_date DESC, i.published_at DESC, i.id DESC`)
