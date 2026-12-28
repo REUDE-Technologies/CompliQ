@@ -1586,10 +1586,10 @@ function handleAddSolarDefect(e) {
     notes: document.getElementById('md-notes').value||'Manually entered observation.'
   };
   STATE.defects.push(newDef);
-  saveSolarData();
   const arr = STATE.arrays.find(a => a.id === arrId);
   if (arr) { arr.anomalies++; if (!arr.defects) arr.defects = []; arr.defects.push(newDef.id); }
   logManualRecord(`Defect Recorded: ${newDef.id} — ${newDef.type} on ${arr?.assetId} ${newDef.string} (SEV-${sev})`);
+  saveSolarData();   // after the array's count and defect list are updated, so the saved copy includes them
   showToast(`Defect ${newDef.id} recorded`, 'success');
   e.target.reset();
 }
