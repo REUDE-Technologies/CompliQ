@@ -1,4 +1,9 @@
--- 0003_analysis_status.sql
+-- 0005_analysis_status.sql (called 0003_analysis_status.sql in older copies of the Studio docs; 0003 in
+-- compliq-cloudflare/migrations is 0003_clients.sql)
+--
+-- Apply ONLY in the same deploy as the Worker/dashboard change that returns analysis_status and never shows a
+-- not_analysed photo as clean (docs/CLOUDFLARE_CHANGES.md). Once the column exists the Studio publishes partly
+-- analysed inspections; without that change their unchecked photos would look clean.
 -- What the CompliQ Inspection Studio needs to publish inspections in which only some photos went through the model.
 --
 -- inspection_points.analysis_status says whether the model looked at a point's photo:
