@@ -522,7 +522,8 @@ class Cloud:
             problems += more
         if problems:
             raise CloudError("Not saved: " + "; ".join(problems), problems)
-        rows = self.d1.query("SELECT * FROM turbines WHERE org_id = ? AND code = ?", [org_id, code])
+        rows = self.d1.query("SELECT * FROM turbines WHERE org_id = ? AND code = ? COLLATE NOCASE "
+                             "ORDER BY code = ? DESC LIMIT 1", [org_id, code, code])
         added = False
         if not rows:
             fleet = next((t for t in self.turbines(org_id) if t["code"].upper() == code.upper()), None)
@@ -531,7 +532,8 @@ class Cloud:
             merged = {**{k: fleet.get(k) for k in TURBINE_FIELDS}, **clean,
                       "blade_serials": new_serials or fleet.get("blade_serials")}
             self.ensure_turbine(org_id, {"code": fleet["code"], **merged}, by)
-            rows = self.d1.query("SELECT * FROM turbines WHERE org_id = ? AND code = ?", [org_id, code])
+            rows = self.d1.query("SELECT * FROM turbines WHERE org_id = ? AND code = ? COLLATE NOCASE "
+                                 "ORDER BY code = ? DESC LIMIT 1", [org_id, code, code])
             added = True
         row = dict(rows[0])
         tid = row["id"]
@@ -699,7 +701,10 @@ class Cloud:
         serial_problems = {i: p for i, p in ((i, text_problem(f"Blade {'ABC'[i - 1]} serial", s))
                                              for i, s in enumerate(serials[:3], start=1)) if p}
         problems += list(serial_problems.values())
-        rows = self.d1.query("SELECT id FROM turbines WHERE org_id = ? AND code = ?", [org_id, code])
+        # The code typed may differ in case from the stored one (wtg-01 / WTG-01): use the stored turbine, never
+        # add a second one, and never rewrite its code. An exact match wins if both spellings exist.
+        rows = self.d1.query("SELECT id FROM turbines WHERE org_id = ? AND code = ? COLLATE NOCASE "
+                             "ORDER BY code = ? DESC LIMIT 1", [org_id, code, code])
         stmts: list[tuple[str, list[Any]]] = []
         if rows:
             tid = rows[0]["id"]

@@ -18,7 +18,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -32,15 +34,23 @@ def safe_name(text: str) -> str:
 
 def write_json_atomic(path: Path, data: Any, indent: int | None = 2) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=indent, ensure_ascii=False) + ("\n" if indent else ""), encoding="utf-8")
-    for attempt in range(10):  # Windows: another process may have the file open for a moment
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:
-            time.sleep(0.05 * (attempt + 1))
-    os.replace(tmp, path)
+    # A temp name of its own per write: two requests writing the same file at once must not share one temp file.
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:12]}.tmp")
+    try:
+        tmp.write_text(json.dumps(data, indent=indent, ensure_ascii=False) + ("\n" if indent else ""), encoding="utf-8")
+        for attempt in range(10):  # Windows: another process may have the file open for a moment
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                time.sleep(0.05 * (attempt + 1))
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def read_json(path: Path, default: Any = None) -> Any:
@@ -48,6 +58,16 @@ def read_json(path: Path, default: Any = None) -> Any:
         return json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return default
+
+
+_LOCKS: dict[str, threading.RLock] = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+def _lock_for(qa_dir: Path) -> threading.RLock:
+    key = os.path.normcase(os.path.abspath(qa_dir))
+    with _LOCKS_GUARD:
+        return _LOCKS.setdefault(key, threading.RLock())
 
 
 class Workspace:
@@ -77,6 +97,12 @@ class Workspace:
 
     def exists(self) -> bool:
         return self.qa_file("inspection").exists()
+
+    @property
+    def lock(self) -> threading.RLock:
+        """One lock per inspection folder, shared by every Workspace object for it in this process: hold it while
+        reading, changing and writing review.json so two requests at once cannot lose each other's edits."""
+        return _lock_for(self.qa_dir)
 
     def log(self, message: str) -> None:
         self.qa_dir.mkdir(parents=True, exist_ok=True)
