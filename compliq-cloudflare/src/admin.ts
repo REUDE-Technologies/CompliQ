@@ -218,6 +218,7 @@ admin.post("/organizations", requireGlobalAdmin, async (c) => {
   const body = await readJson(c);
   const name = str(body.name, 120);
   if (!name) fail(400, "Organization name is required.");
+  checkText("Organization name", name);         // the admin pages show it as HTML
   // Login email for the organization's first account (any address); optional for older callers.
   const email = str(body.email, 254).toLowerCase();
   if (email && !EMAIL.test(email)) fail(400, "Enter a valid email address for the organization's login.");
@@ -232,13 +233,21 @@ admin.post("/organizations", requireGlobalAdmin, async (c) => {
 });
 
 // Create the organization, or repair it by adding its missing operator. (Solar admin route kept from the old server.)
+// Only the global administrator may repair an organization that already exists: otherwise a solar administrator
+// could type any customer's name and receive the password of a new Fleet Operator account inside that organization.
 admin.post("/solar/organizations", requireSolarAdmin, async (c) => {
   const db = c.env.DB;
   const name = str((await readJson(c)).name, 120);
   if (!name) fail(400, "Organization name is required.");
+  checkText("Organization name", name);         // the admin pages show it as HTML
   const orgKey = organizationKey(name);
   if (orgKey === PLATFORM_KEY || orgKey === "organization") fail(409, "This organization already exists.");
   const existing = await db.prepare("SELECT id, name FROM organizations WHERE org_key = ?").bind(orgKey).first<{ id: string; name: string }>();
+  if (existing && !isGlobalAdmin(c.get("user"))) {
+    const operator = await db.prepare(`${USER_SELECT} WHERE u.org_id = ? AND u.email = ? AND u.sector = 'wind'`)
+      .bind(existing.id, `operator@${orgKey}.tech`).first<User>();
+    return c.json({ organization: { name: existing.name, orgKey }, operator: operator ? publicUser(operator) : null, repaired: false });
+  }
   const orgId = existing?.id ?? crypto.randomUUID();
   const stmts: D1PreparedStatement[] = [];
   if (!existing) stmts.push(db.prepare("INSERT INTO organizations (id, name, org_key) VALUES (?, ?, ?)").bind(orgId, name, orgKey));

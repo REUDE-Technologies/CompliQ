@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet">
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.2/dist/chart.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.2/dist/chart.umd.min.js" integrity="sha384-e6cc9LaIG7xZ3XD5B+jtr1NhTWPQGQdRCh6xiZ+ZFUtWCpg4ycv3Sh+SkZoopvUY" crossorigin="anonymous"></script>
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
     :root {
@@ -975,7 +975,7 @@ function renderOverview() {
       const editors = members.filter(u=>/(editor|engineer|manager|operator)/i.test(u.role)).length;
       const viewers = members.filter(u=>/(viewer|analyst)/i.test(u.role)).length;
       tbody.innerHTML += `<tr>
-        <td><strong>${org}</strong></td>
+        <td><strong>${adminEsc(org)}</strong></td>
         <td>${members.length}</td>
         <td><span class="badge badge-active">${active}</span></td>
         <td>${admins}</td><td>${editors}</td><td>${viewers}</td>
@@ -994,10 +994,10 @@ function renderOverview() {
   } else {
     recent.forEach(u => {
       rsbody.innerHTML += `<tr>
-        <td>${u.firstName} ${u.lastName}</td>
-        <td>${u.email}</td>
-        <td>${u.org || '—'}</td>
-        <td><span class="badge badge-role">${u.role || '—'}</span></td>
+        <td>${adminEsc(u.firstName)} ${adminEsc(u.lastName)}</td>
+        <td>${adminEsc(u.email)}</td>
+        <td>${adminEsc(u.org || '—')}</td>
+        <td><span class="badge badge-role">${adminEsc(u.role || '—')}</span></td>
         <td>${fmtDateTime(u.createdAt)}</td>
       </tr>`;
     });
@@ -1023,13 +1023,13 @@ function renderAccess() {
   } else {
     realUploads.sort((a,b) => new Date(b.timestamp) - new Date(a.timestamp)).slice(0, 50).forEach((upload) => {
       tbody.innerHTML += `<tr>
-        <td><strong>${upload.id}</strong></td>
-        <td>${upload.uploadedByName}<br/><small style="color:#94b3b6;">${upload.uploadedBy}</small></td>
-        <td>${upload.fileType}</td>
-        <td>${upload.records}</td>
+        <td><strong>${adminEsc(upload.id)}</strong></td>
+        <td>${adminEsc(upload.uploadedByName)}<br/><small style="color:#94b3b6;">${adminEsc(upload.uploadedBy)}</small></td>
+        <td>${adminEsc(upload.fileType)}</td>
+        <td>${adminEsc(upload.records)}</td>
         <td>${fmtDateTime(upload.timestamp)}</td>
-        <td><span class="badge badge-active">${upload.status}</span></td>
-        <td><button class="btn btn-teal" style="padding:4px 10px;font-size:0.75rem;" onclick="alert('Upload ID: ' + '${upload.id}' + '\\nAsset: ' + '${upload.assetId}' + '\\nSize: ' + (${upload.fileSize}/1024).toFixed(2) + ' KB')">Details</button></td>
+        <td><span class="badge badge-active">${adminEsc(upload.status)}</span></td>
+        <td><button class="btn btn-teal" style="padding:4px 10px;font-size:0.75rem;" onclick="alert('Upload ID: ' + ${adminJs(upload.id)} + '\\nAsset: ' + ${adminJs(upload.assetId)} + '\\nSize: ' + (${Number(upload.fileSize) || 0}/1024).toFixed(2) + ' KB')">Details</button></td>
       </tr>`;
     });
   }
@@ -1044,7 +1044,7 @@ function populateAnaOrgFilter() {
   const orgs = distinctOrgs(users);
   const cur = sel.value;
   sel.innerHTML = '<option value="">All Organizations</option>';
-  orgs.forEach(o => sel.innerHTML += `<option value="${o}" ${o===cur?'selected':''}>${o}</option>`);
+  orgs.forEach(o => sel.innerHTML += `<option value="${adminEsc(o)}" ${o===cur?'selected':''}>${adminEsc(o)}</option>`);
 }
 
 function getSimulatedData(orgFilter) {
@@ -1087,7 +1087,7 @@ function renderAnalytics() {
   // Events by type (simulated)
   const evTypes = [{type:'User Login',count:sim.logins.reduce((a,b)=>a+b,0)},{type:'File Upload',count:sim.uploads.reduce((a,b)=>a+b,0)},{type:'Report Generated',count:sim.reps.reduce((a,b)=>a+b,0)},{type:'Profile Update',count:Math.floor(Math.random()*20)+5},{type:'Data Export',count:Math.floor(Math.random()*10)+2}];
   const total = evTypes.reduce((a,e)=>a+e.count,0);
-  document.getElementById('events-type-body').innerHTML = evTypes.map(e=>`<tr><td>${e.type}</td><td><strong>${e.count}</strong></td><td>${total>0?((e.count/total)*100).toFixed(1)+'%':'—'}</td></tr>`).join('');
+  document.getElementById('events-type-body').innerHTML = evTypes.map(e=>`<tr><td>${adminEsc(e.type)}</td><td><strong>${e.count}</strong></td><td>${total>0?((e.count/total)*100).toFixed(1)+'%':'—'}</td></tr>`).join('');
   buildChart('chart-events-bar','bar',{
     labels:evTypes.map(e=>e.type),
     datasets:[{label:'Count',data:evTypes.map(e=>e.count),backgroundColor:CHART_COLORS,borderRadius:6}]
@@ -1104,8 +1104,8 @@ function renderAnalytics() {
   document.getElementById('per-user-body').innerHTML = users.length === 0
     ? '<tr><td colspan="5"><div class="empty-state">No users found.</div></td></tr>'
     : users.map(u=>`<tr>
-        <td>${u.firstName} ${u.lastName}</td>
-        <td>${u.org||'—'}</td>
+        <td>${adminEsc(u.firstName)} ${adminEsc(u.lastName)}</td>
+        <td>${adminEsc(u.org || '—')}</td>
         <td>${fmtDate(u.lastLogin || u.createdAt)}</td>
         <td>${Math.floor(Math.random()*15)}</td>
         <td>${Math.floor(Math.random()*8)}</td>
@@ -1116,7 +1116,7 @@ function renderAnalytics() {
   document.getElementById('per-org-body').innerHTML = Object.keys(orgGroups).length === 0
     ? '<tr><td colspan="5"><div class="empty-state">No organizations found.</div></td></tr>'
     : Object.entries(orgGroups).map(([org,members])=>`<tr>
-        <td><strong>${org}</strong></td>
+        <td><strong>${adminEsc(org)}</strong></td>
         <td>${members.filter(u=>u.status==='active').length}</td>
         <td>${Math.floor(Math.random()*50)+5}</td>
         <td>${Math.floor(Math.random()*20)+1}</td>
@@ -1130,7 +1130,7 @@ function renderAnalytics() {
   }));
   document.getElementById('events-log-body').innerHTML = evLog.length === 0
     ? '<tr><td colspan="5"><div class="empty-state">No events recorded.</div></td></tr>'
-    : evLog.map(e=>`<tr><td>${fmtDateTime(e.ts)}</td><td>${e.org}</td><td>${e.user}</td><td><span class="badge badge-role">${e.type}</span></td><td>${e.details}</td></tr>`).join('');
+    : evLog.map(e=>`<tr><td>${fmtDateTime(e.ts)}</td><td>${adminEsc(e.org)}</td><td>${adminEsc(e.user)}</td><td><span class="badge badge-role">${adminEsc(e.type)}</span></td><td>${adminEsc(e.details)}</td></tr>`).join('');
 }
 
 /* ══════════════════════════════════════════════════
@@ -1141,7 +1141,7 @@ function populateUsersOrgFilter() {
   const users = getUsers().filter(u=>u.email!==ADMIN_EMAIL);
   const cur = sel.value;
   sel.innerHTML = '<option value="">All Organizations</option>';
-  distinctOrgs(users).forEach(o=>sel.innerHTML+=`<option value="${o}" ${o===cur?'selected':''}>${o}</option>`);
+  distinctOrgs(users).forEach(o=>sel.innerHTML+=`<option value="${adminEsc(o)}" ${o===cur?'selected':''}>${adminEsc(o)}</option>`);
 }
 
 function renderUsers() {
@@ -1160,18 +1160,18 @@ function renderUsers() {
     const statusBadge = u.status==='active'?'badge-active':u.status==='rejected'?'badge-rejected':'badge-pending';
     const statusLabel = u.status||'pending';
     return `<tr>
-      <td><div class="avatar">${initials(u)}</div></td>
-      <td><strong>${u.firstName} ${u.lastName}</strong></td>
-      <td>${u.email}</td>
-      <td>${u.org||'—'}</td>
-      <td><span class="badge badge-role">${u.role||'—'}</span></td>
-      <td><span class="badge ${statusBadge}">${statusLabel}</span></td>
+      <td><div class="avatar">${adminEsc(initials(u))}</div></td>
+      <td><strong>${adminEsc(u.firstName)} ${adminEsc(u.lastName)}</strong></td>
+      <td>${adminEsc(u.email)}</td>
+      <td>${adminEsc(u.org || '—')}</td>
+      <td><span class="badge badge-role">${adminEsc(u.role || '—')}</span></td>
+      <td><span class="badge ${statusBadge}">${adminEsc(statusLabel)}</span></td>
       <td>${fmtDate(u.createdAt)}</td>
       <td style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-        <select class="role-select" onchange="updateRole('${u.email}', this.value)">
+        <select class="role-select" onchange="updateRole(${adminJs(u.email)}, this.value)">
           ${['Fleet Operator','Maintenance Engineer','Data Analyst','Site Manager','Administrator','Editor','Viewer'].map(r=>`<option ${u.role===r?'selected':''}>${r}</option>`).join('')}
         </select>
-        <button class="btn btn-danger" onclick="removeUser('${u.email}')">✕</button>
+        <button class="btn btn-danger" onclick="removeUser(${adminJs(u.email)})">✕</button>
       </td>
     </tr>`;
   }).join('');
@@ -1359,6 +1359,8 @@ const ADMIN_ORGS = { list: [], loaded: false };
 function adminEsc(v) {
   return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
+// A value passed as a JavaScript string argument inside an onclick="..." attribute.
+function adminJs(v) { return adminEsc(JSON.stringify(String(v ?? ''))); }
 
 async function loadAdminOrgs() {
   try {
@@ -1845,18 +1847,18 @@ function renderOrgsLocal() {
     return `
     <div class="org-accordion">
       <div class="org-acc-header" onclick="toggleAcc('acc-${idx}')">
-        <h4>🏢 ${org}</h4>
+        <h4>🏢 ${adminEsc(org)}</h4>
         <div style="display:flex;align-items:center;gap:12px;"><span>${members.length} member${members.length!==1?'s':''}</span>${removeButton}</div>
       </div>
       <div class="org-acc-body" id="acc-${idx}">
         ${members.length===0?'<p style="color:#94b3b6;font-size:0.84rem;">No members in this organization yet.</p>':
           `<table><thead><tr><th></th><th>Name</th><th>Email</th><th>Role</th><th>Status</th></tr></thead><tbody>
           ${members.map(u=>`<tr>
-            <td><div class="avatar" style="width:28px;height:28px;font-size:0.7rem;">${initials(u)}</div></td>
-            <td>${u.firstName} ${u.lastName}</td>
-            <td>${u.email}</td>
-            <td><span class="badge badge-role">${u.role||'—'}</span></td>
-            <td><span class="badge ${u.status==='active'?'badge-active':u.status==='rejected'?'badge-rejected':'badge-pending'}">${u.status||'pending'}</span></td>
+            <td><div class="avatar" style="width:28px;height:28px;font-size:0.7rem;">${adminEsc(initials(u))}</div></td>
+            <td>${adminEsc(u.firstName)} ${adminEsc(u.lastName)}</td>
+            <td>${adminEsc(u.email)}</td>
+            <td><span class="badge badge-role">${adminEsc(u.role || '—')}</span></td>
+            <td><span class="badge ${u.status==='active'?'badge-active':u.status==='rejected'?'badge-rejected':'badge-pending'}">${adminEsc(u.status || 'pending')}</span></td>
           </tr>`).join('')}
           </tbody></table>`}
       </div>
@@ -1885,15 +1887,15 @@ function renderApprovals() {
   list.innerHTML = pending.map(u=>`
     <div class="approval-card" id="acard-${btoa(u.email).replace(/=/g,'')}">
       <div class="approval-info">
-        <div class="avatar" style="width:44px;height:44px;font-size:1rem;">${initials(u)}</div>
+        <div class="avatar" style="width:44px;height:44px;font-size:1rem;">${adminEsc(initials(u))}</div>
         <div class="approval-meta">
-          <h4>${u.firstName} ${u.lastName}</h4>
-          <p>${u.email} &nbsp;•&nbsp; ${u.org||'—'} &nbsp;•&nbsp; <span class="badge badge-role">${u.role||'—'}</span> &nbsp;•&nbsp; Registered: ${fmtDate(u.createdAt)}</p>
+          <h4>${adminEsc(u.firstName)} ${adminEsc(u.lastName)}</h4>
+          <p>${adminEsc(u.email)} &nbsp;•&nbsp; ${adminEsc(u.org || '—')} &nbsp;•&nbsp; <span class="badge badge-role">${adminEsc(u.role || '—')}</span> &nbsp;•&nbsp; Registered: ${fmtDate(u.createdAt)}</p>
         </div>
       </div>
       <div class="approval-actions">
-        <button class="btn-approve" onclick="approveUser('${u.email}')">✅ Approve</button>
-        <button class="btn-reject" onclick="rejectUser('${u.email}')">✖ Reject</button>
+        <button class="btn-approve" onclick="approveUser(${adminJs(u.email)})">✅ Approve</button>
+        <button class="btn-reject" onclick="rejectUser(${adminJs(u.email)})">✖ Reject</button>
       </div>
     </div>`).join('');
 }
