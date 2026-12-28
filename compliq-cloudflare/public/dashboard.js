@@ -1492,7 +1492,7 @@ function renderAssetList(filter = 'all') {
       <div class="asset-anom ${anomClass}">${t.anomalies} anomalies</div>
       <div class="asset-loc">
         <span>${t.location}</span>
-        <span class="asset-gps">📍 ${t.gps.lat}°N, ${t.gps.lng}°E</span>
+        <span class="asset-gps">${t.gps ? `📍 ${t.gps.lat}°N, ${t.gps.lng}°E` : ''}</span>
       </div>
       <div style="font-size:0.7rem;color:var(--c-muted)">Last inspection date: ${t.lastInspection}</div>
       <button class="view-btn" data-id="${t.id}">View Detail →</button>
@@ -1618,7 +1618,7 @@ function renderTurbineInfo(t) {
   extra.innerHTML = `
     <div class="turbine-extra-grid">
       ${stat('Location', t.location)}
-      ${stat('GPS Coordinates', `${t.gps.lat}°N, ${t.gps.lng}°E`)}
+      ${stat('GPS Coordinates', t.gps ? `${t.gps.lat}°N, ${t.gps.lng}°E` : '—')}
       ${stat('State', t.state)}
       ${stat('Blade Length', (t.bladeLength || (t.rotorDia/2)) + ' m')}
       ${stat('Hub Height', t.hubHeight + ' m')}
@@ -4717,7 +4717,7 @@ function handleIngest(e) {
             action: item.action || 'Inspect asset',
             status: item.status || 'Pending',
             method: item.method || 'Bulk Import',
-            gps: item.gps || (turbine ? `${turbine.gps.lat}, ${turbine.gps.lng}` : ''),
+            gps: item.gps || (turbine?.gps ? `${turbine.gps.lat}, ${turbine.gps.lng}` : ''),
             campaign: item.campaign || 'BULK-IMPORT',
             inspDate: item.inspDate || new Date().toISOString().slice(0,10),
             notes: item.notes || 'Bulk imported defect.'
@@ -4796,7 +4796,7 @@ function handleIngest(e) {
         action: document.getElementById('ig-action').value,
         status: 'Pending',
         method: 'API Ingestion',
-        gps: turbine ? `${turbine.gps.lat}, ${turbine.gps.lng}` : '',
+        gps: turbine?.gps ? `${turbine.gps.lat}, ${turbine.gps.lng}` : '',
         campaign: 'INGEST-' + new Date().toISOString().slice(0,7),
         inspDate: new Date().toISOString().slice(0,10),
         notes: 'Ingested via REUDE API endpoint.'
@@ -5109,7 +5109,7 @@ function handleAddDefect(e) {
     action: document.getElementById('md-action').value,
     status: 'Pending',
     method: document.getElementById('md-method').value,
-    gps: document.getElementById('md-gps').value || (turbine ? `${turbine.gps.lat}, ${turbine.gps.lng}` : ''),
+    gps: document.getElementById('md-gps').value || (turbine?.gps ? `${turbine.gps.lat}, ${turbine.gps.lng}` : ''),
     campaign: document.getElementById('md-campaign').value || 'MANUAL-ENTRY',
     inspDate: document.getElementById('md-date').value || new Date().toISOString().slice(0,10),
     notes: document.getElementById('md-notes').value || 'Manually recorded defect.'
@@ -6074,7 +6074,7 @@ function processAIQuery(q) {
   }
   if (query.includes('location') || query.includes('gps') || query.includes('where')) {
     return `<strong>Turbine Locations:</strong><br>` +
-      db.turbines.map(t => `• ${t.assetId}: ${t.location} <br>&nbsp;&nbsp;📍 ${t.gps.lat}°N, ${t.gps.lng}°E`).join('<br>');
+      db.turbines.map(t => `• ${t.assetId}: ${t.location} ${t.gps ? `<br>&nbsp;&nbsp;📍 ${t.gps.lat}°N, ${t.gps.lng}°E` : ''}`).join('<br>');
   }
   if (query.includes('delamination')) {
     const d = db.defects.filter(d => d.type === 'Delamination');
