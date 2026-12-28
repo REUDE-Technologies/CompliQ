@@ -3,6 +3,7 @@ import type { Context, MiddlewareHandler } from "hono";
 import { getCookie } from "hono/cookie";
 import { HTTPException } from "hono/http-exception";
 import { sha256 } from "./security";
+import { readTextCapped } from "./body";
 
 export type Bindings = {
   DB: D1Database;
@@ -59,9 +60,8 @@ export const fail = (status: 400 | 401 | 403 | 404 | 409 | 412 | 413 | 422 | 429
 
 /** Parse a JSON body with a size cap (the old server accepted 20 MB on every route). */
 export async function readJson<T = Record<string, unknown>>(c: C, maxBytes = 64 * 1024): Promise<T> {
-  if (Number(c.req.header("content-length") ?? 0) > maxBytes) fail(413, "Request is too large.");
-  const text = await c.req.text();
-  if (text.length > maxBytes) fail(413, "Request is too large.");
+  const text = await readTextCapped(c.req.raw, maxBytes);   // refuses a large Content-Length, stops a chunked body at the cap
+  if (text === null || text.length > maxBytes) fail(413, "Request is too large.");
   try {
     const v = JSON.parse(text || "{}");
     if (!v || typeof v !== "object") throw new Error();

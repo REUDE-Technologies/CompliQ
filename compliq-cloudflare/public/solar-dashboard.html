@@ -567,9 +567,10 @@ async function checkAuth() {
     document.getElementById('user-display-name').textContent = `${session.firstName || 'Solar'} ${session.lastName || 'Engineer'}`.trim();
     document.getElementById('user-display-role').textContent = session.role || 'Solar Fleet Engineer';
     
-    // Show admin button if user is administrator
+    // Show admin button only to a REUDE solar Administrator: admin-solar.html and /api/admin/solar let nobody else in
+    // (same rule as isSolarAdmin on the server; a customer organization's Administrator would be signed out there).
     const adminBtn = document.getElementById('admin-nav-btn');
-    if (session.role === 'Administrator' || session.email === 'admin@reude.tech') {
+    if (session.role === 'Administrator' && session.sector === 'solar' && session.orgKey === 'reudetechnologies') {
       if (adminBtn) {
         adminBtn.style.display = 'flex';
         adminBtn.onclick = () => window.location.href = 'admin-solar.html';
@@ -920,7 +921,7 @@ function renderAssetList(filter = 'all') {
       <div class="asset-anom ${anomClass}">${arr.anomalies} defects</div>
       <div class="asset-loc">
         <span>${arr.location}</span>
-        <span class="asset-gps">📍 ${arr.gps.lat}°N, ${arr.gps.lng}°E</span>
+        <span class="asset-gps">${arr.gps ? `📍 ${arr.gps.lat}°N, ${arr.gps.lng}°E` : ''}</span>
       </div>
       <div style="font-size:0.7rem;color:var(--c-muted)">
         DC: ${arr.dcPower} MW<br>PR: ${arr.prRatio}
@@ -979,7 +980,7 @@ function renderArrayInfo(arr) {
       <span style="font-size:1.1rem;font-weight:800;color:#fff">${arr.assetId} — ${arr.name}</span>
     </div>
     ${stat('Location', arr.location)}
-    ${stat('GPS', `${arr.gps.lat}°N, ${arr.gps.lng}°E`)}
+    ${stat('GPS', arr.gps ? `${arr.gps.lat}°N, ${arr.gps.lng}°E` : '—')}
     ${stat('Site', arr.site)}
     ${stat('State', arr.state)}
     ${stat('Manufacturer', arr.manufacturer)}
@@ -1128,7 +1129,7 @@ function renderReport() {
     <div class="assess-section">
       <h4>Asset &amp; Location</h4>
       <p><strong>${arr?.assetId}</strong> — ${arr?.name}<br>
-      ${arr?.location}<br>GPS: ${arr?.gps.lat}°N, ${arr?.gps.lng}°E<br>
+      ${arr?.location}<br>GPS: ${arr?.gps ? `${arr.gps.lat}°N, ${arr.gps.lng}°E` : '—'}<br>
       ${d.string}, Panel ${d.panel}</p>
     </div>
     <div class="assess-section">
@@ -1229,7 +1230,7 @@ function generatePDFReport() {
   doc.text(`${arr.assetId} — ${arr.name}`, 14, 56);
   doc.setFontSize(9); doc.setFont('helvetica', 'normal'); doc.setTextColor(175, 221, 229);
   doc.text(`${arr.site} | ${arr.state} | ${arr.capacity} MW`, 14, 64);
-  doc.text(`GPS: ${arr.gps.lat}°N, ${arr.gps.lng}°E | Campaign: ${arr.campaign}`, 14, 70);
+  doc.text(`GPS: ${arr.gps ? `${arr.gps.lat}°N, ${arr.gps.lng}°E` : '—'} | Campaign: ${arr.campaign}`, 14, 70);
   doc.text(`Panels: ${arr.panels.toLocaleString()} | Module: ${arr.manufacturer} ${arr.model}`, 14, 76);
 
   const metrics = [

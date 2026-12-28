@@ -11,6 +11,11 @@ import { pbkdf2Sync, randomBytes, randomUUID } from "node:crypto";
 import { writeFileSync, unlinkSync } from "node:fs";
 import { createInterface } from "node:readline";
 
+// npx is npx.cmd on Windows, which Node only starts through a shell; elsewhere it runs directly.
+const npx = (args, options) => process.platform === "win32"
+  ? execFileSync(["npx", ...args].join(" "), { ...options, shell: true })
+  : execFileSync("npx", args, options);
+
 const args = process.argv.slice(2);
 const email = (args.find((a) => !a.startsWith("--")) ?? "").trim().toLowerCase();
 const target = args.includes("--remote") ? "--remote" : args.includes("--local") ? "--local" : null;
@@ -53,7 +58,7 @@ DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE email = ${q(em
 const file = `.create-admin-${randomBytes(4).toString("hex")}.sql`;
 writeFileSync(file, sql, { mode: 0o600 });
 try {
-  execFileSync("npx.cmd", ["wrangler", "d1", "execute", "compliq-db", target, "--file", file, "--yes"], {shell: true, stdio: "inherit" });
+  npx(["wrangler", "d1", "execute", "compliq-db", target, "--file", file, "--yes"], { stdio: "inherit" });
   console.log(solar
     ? `\nSolar administrator ${email} is ready. Sign in on the solar dashboard with organization "REUDE Technologies".`
     : `\nGlobal administrator ${email} is ready. Sign in with the admin option (organization "__admin__").`);

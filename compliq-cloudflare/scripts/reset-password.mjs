@@ -8,6 +8,11 @@ import { execFileSync } from "node:child_process";
 import { pbkdf2Sync, randomBytes, randomInt } from "node:crypto";
 import { writeFileSync, unlinkSync } from "node:fs";
 
+// npx is npx.cmd on Windows, which Node only starts through a shell; elsewhere it runs directly.
+const npx = (args, options) => process.platform === "win32"
+  ? execFileSync(["npx", ...args].join(" "), { ...options, shell: true })
+  : execFileSync("npx", args, options);
+
 const args = process.argv.slice(2);
 const email = (args.find((a, i) => !a.startsWith("--") && args[i - 1] !== "--org") ?? "").trim().toLowerCase();
 const org = args[args.indexOf("--org") + 1];
@@ -32,7 +37,7 @@ SELECT changes() AS updated;`;
 const file = `.reset-${randomBytes(4).toString("hex")}.sql`;
 writeFileSync(file, sql, { mode: 0o600 });
 try {
-  const out = execFileSync("npx", ["wrangler", "d1", "execute", "compliq-db", target, "--file", file, "--yes", "--json"], { encoding: "utf8" });
+  const out = npx(["wrangler", "d1", "execute", "compliq-db", target, "--file", file, "--yes", "--json"], { encoding: "utf8" });
   const updated = JSON.parse(out).at(-1)?.results?.[0]?.updated;
   if (!updated) { console.error(`No ${sector} account ${email} in organization "${org}".`); process.exit(1); }
   console.log(`One-time password for ${email}: ${temp}\nGive it to them privately; they must change it when they sign in.`);
