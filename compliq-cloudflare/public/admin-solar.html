@@ -526,11 +526,18 @@ const CHART_COLORS = [
 function getUsers() {
   return JSON.parse(localStorage.getItem(USERS_KEY) || '[]');
 }
-function saveUsers(users) {
+// users: the whole cached list (kept in this browser); changed: only the account(s) this action changed. Only those
+// are sent, so other admins' newer changes to the rest of the list are not overwritten with this page's old copy.
+function saveUsers(users, changed = users) {
   const safeUsers = users.map(user => { const safe = { ...user }; delete safe.password; return safe; });
   localStorage.setItem(USERS_KEY, JSON.stringify(safeUsers));
   if (!window.CompliQApi?.hasSession()) return Promise.reject(new Error('Your solar administrator session has expired.'));
-  return CompliQApi.request('/admin/solar/users/sync', { method: 'POST', body: JSON.stringify({ users }) });
+  if (!changed.length) return Promise.resolve({ success: true, synced: 0 });
+  return CompliQApi.request('/admin/solar/users/sync', { method: 'POST', body: JSON.stringify({ users: changed }) });
+}
+// One account (email + organization + sector) with only the fields an action changed.
+function userChange(user, fields) {
+  return { email: user.email, org: user.org, orgKey: user.orgKey, sector: user.sector, ...fields };
 }
 function getNum(key) {
   return parseInt(localStorage.getItem(key) || '0', 10);
@@ -811,14 +818,19 @@ function renderUsers() {
 async function updateRole(email, newRole) {
   const users = getUsers();
   const idx = users.findIndex(u=>u.email===email);
-  if (idx>-1) { users[idx].role = newRole; try { await saveUsers(users); } catch (error) { alert(error.message || 'Could not save role change.'); } }
+  if (idx>-1) { users[idx].role = newRole; try { await saveUsers(users, [userChange(users[idx], { role: newRole })]); } catch (error) { alert(error.message || 'Could not save role change.'); } }
 }
 
 async function removeUser(email) {
   if (!confirm(`Remove user ${email}? This cannot be undone.`)) return;
   try {
-    await CompliQApi.request(`/admin/solar/users?email=${encodeURIComponent(email)}`, { method: 'DELETE' });
-    saveUsers(getUsers().filter(u=>u.email!==email));
+    // Only this one solar account: the same email can also have accounts in other organizations.
+    const users = getUsers();
+    const target = users.find(u => u.email === email && u.sector === 'solar') || users.find(u => u.email === email);
+    const query = new URLSearchParams({ email });
+    if (target?.orgKey) query.set('orgKey', target.orgKey);
+    await CompliQApi.request(`/admin/solar/users?${query}`, { method: 'DELETE' });
+    saveUsers(target ? users.filter(u => u !== target) : users, []);
   } catch (error) { alert(error.message || 'Could not remove this account from MongoDB.'); return; }
   renderUsers();
   updatePendingBadge();
@@ -915,7 +927,7 @@ function renderApprovals() {
 async function approveUser(email) {
   const users = getUsers();
   const idx = users.findIndex(u=>u.email===email);
-  if (idx>-1) { users[idx].status = 'active'; try { await saveUsers(users); } catch (error) { alert(error.message || 'Could not approve this account in MongoDB.'); return; } }
+  if (idx>-1) { users[idx].status = 'active'; try { await saveUsers(users, [userChange(users[idx], { status: 'active' })]); } catch (error) { alert(error.message || 'Could not approve this account in MongoDB.'); return; } }
   renderApprovals();
   updatePendingBadge();
 }
@@ -923,7 +935,7 @@ async function approveUser(email) {
 async function rejectUser(email) {
   const users = getUsers();
   const idx = users.findIndex(u=>u.email===email);
-  if (idx>-1) { users[idx].status = 'rejected'; try { await saveUsers(users); } catch (error) { alert(error.message || 'Could not reject this account in MongoDB.'); return; } }
+  if (idx>-1) { users[idx].status = 'rejected'; try { await saveUsers(users, [userChange(users[idx], { status: 'rejected' })]); } catch (error) { alert(error.message || 'Could not reject this account in MongoDB.'); return; } }
   renderApprovals();
   updatePendingBadge();
 }
