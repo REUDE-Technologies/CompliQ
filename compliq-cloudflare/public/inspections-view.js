@@ -38,11 +38,11 @@
 
   function describe(p) {
     if (!p) return '';
-    if (p.component && p.component !== 'blade') return `${p.component === 'nacelle' ? 'Nacelle / rotor' : 'Tower'} · photo ${p.point}`;
+    if (p.component && p.component !== 'blade') return `${p.component === 'nacelle' ? 'Nacelle / rotor' : 'Tower'} · photo ${esc(p.point)}`;
     const serial = S.data?.blades?.find((b) => b.blade === p.blade)?.serial;
-    return `Blade ${LETTER[p.blade]}${serial ? ` (${esc(serial)})` : ''} · ${SIDE_NAMES[p.side]} · P${String(p.point).padStart(2, '0')}${p.distance_m != null ? ` · ${Number(p.distance_m).toFixed(1)} m from root` : ''}`;
+    return `Blade ${LETTER[p.blade]}${serial ? ` (${esc(serial)})` : ''} · ${SIDE_NAMES[p.side]} · P${esc(String(p.point).padStart(2, '0'))}${p.distance_m != null ? ` · ${Number(p.distance_m).toFixed(1)} m from root` : ''}`;
   }
-  const catBadge = (c, suggested) => (c ? `<span class="insp-cat" style="background:${catColour(c)}" title="CAT ${c} ${esc(catName(c))}${suggested ? ' (suggested by the model)' : ''}">CAT ${c}${suggested ? '<i>s</i>' : ''}</span>` : '');
+  const catBadge = (c, suggested) => (c ? `<span class="insp-cat" style="background:${esc(catColour(c))}" title="CAT ${esc(c)} ${esc(catName(c))}${suggested ? ' (suggested by the model)' : ''}">CAT ${esc(c)}${suggested ? '<i>s</i>' : ''}</span>` : '');
 
   // ---------------------------------------------------------------- shell
   function shell(root) {
@@ -106,7 +106,7 @@
     $('#insp-tlist').innerHTML = list.map((t) => `<button type="button" class="insp-titem ${t.id === S.turbineId ? 'active' : ''}" data-tid="${esc(t.id)}">
         <span class="insp-tcode">${esc(t.code)}${t.worst_cat ? catBadge(t.worst_cat) : ''}</span>
         <span class="insp-tname">${esc(t.name && t.name !== t.code ? t.name : (t.site || ''))}</span>
-        <span class="insp-tmeta">${t.latest_inspection_date ? `Last inspected ${day(t.latest_inspection_date)} · ${t.defects || 0} finding${t.defects === 1 ? '' : 's'}` : 'No published inspection'}${many ? ` · ${esc(t.org_name)}` : ''}</span>
+        <span class="insp-tmeta">${t.latest_inspection_date ? `Last inspected ${esc(day(t.latest_inspection_date))} · ${esc(t.defects || 0)} finding${t.defects === 1 ? '' : 's'}` : 'No published inspection'}${many ? ` · ${esc(t.org_name)}` : ''}</span>
       </button>`).join('') || '<p class="insp-muted">No turbines.</p>';
     $$('#insp-tlist [data-tid]').forEach((b) => b.addEventListener('click', () => selectTurbine(b.dataset.tid)));
   }
@@ -163,13 +163,13 @@
         <div class="insp-head-top">
           <div><h2>${esc(t.code || i.turbine_code)}${t.name && t.name !== t.code ? ` <span>${esc(t.name)}</span>` : ''}</h2>
             <p>${facts || '&nbsp;'}${serials ? ` · Blades ${serials}` : ''}</p></div>
-          <label class="insp-pick"><span>Inspection</span><select id="insp-insp" class="insp-select">${S.inspections.map((x) => `<option value="${esc(x.id)}" ${x.id === i.id ? 'selected' : ''}>${day(x.inspection_date)}${x.status !== 'published' ? ` (${esc(x.status)})` : ''}${x.worst_cat ? ` · worst CAT ${x.worst_cat}` : ''}</option>`).join('')}</select></label>
+          <label class="insp-pick"><span>Inspection</span><select id="insp-insp" class="insp-select">${S.inspections.map((x) => `<option value="${esc(x.id)}" ${x.id === i.id ? 'selected' : ''}>${esc(day(x.inspection_date))}${x.status !== 'published' ? ` (${esc(x.status)})` : ''}${x.worst_cat ? ` · worst CAT ${esc(x.worst_cat)}` : ''}</option>`).join('')}</select></label>
         </div>
         <div class="insp-stats">
-          <div><span>Inspected</span><b>${day(i.inspection_date)}</b></div>
+          <div><span>Inspected</span><b>${esc(day(i.inspection_date))}</b></div>
           <div><span>Findings</span><b>${dets.length}</b></div>
           <div><span>Worst</span><b>${worst ? catBadge(worst) + ` ${esc(catName(worst))}` : 'None'}</b></div>
-          <div><span>Photos</span><b>${i.image_count}<small> / ${i.expected_points}</small></b></div>
+          <div><span>Photos</span><b>${esc(String(i.image_count))}<small> / ${esc(String(i.expected_points))}</small></b></div>
           <div><span>Package</span><b>${i.package_status === 'partial' ? '<span class="insp-pill warn">Partial</span>' : '<span class="insp-pill ok">Complete</span>'}${i.status !== 'published' ? ` <span class="insp-pill warn">${esc(i.status)}</span>` : ''}</b></div>
           <div><span>Model</span><b class="insp-mono">${esc(i.model_name)} ${esc(i.model_version)}</b></div>
           ${i.approved_by ? `<div><span>Approved by</span><b>${esc(i.approved_by)}</b></div>` : ''}
@@ -201,7 +201,7 @@
     if (p.id === S.pointId) cls.push('sel');
     if (S.filter === 'findings' && !cat) cls.push('dim');
     const tip = `${p.position_code} — ${p.status !== 'inspected' ? `${p.status}: ${p.reason || ''}` : cat ? `worst CAT ${cat}` : 'clean'}`;
-    return `<button type="button" class="${cls.join(' ')}" data-pid="${p.id}" title="${esc(tip)}" aria-label="${esc(tip)}" ${cat ? `style="background:${catColour(cat)}"` : ''}></button>`;
+    return `<button type="button" class="${cls.join(' ')}" data-pid="${esc(p.id)}" title="${esc(tip)}" aria-label="${esc(tip)}" ${cat ? `style="background:${esc(catColour(cat))}"` : ''}></button>`;
   }
 
   function renderMap() {
@@ -233,7 +233,7 @@
     const rows = S.data.detections.map((d) => ({ d, p: S.points.get(d.point_id) }))
       .sort((a, b) => (catOf(b.d) - catOf(a.d)) || ((rank[a.d.trend] ?? 3) - (rank[b.d.trend] ?? 3)) || a.p.position_code.localeCompare(b.p.position_code));
     $('#insp-findings').innerHTML = rows.length ? `<table class="data-table insp-table"><thead><tr><th>Position</th><th>Defect</th><th>CAT</th><th>Trend</th><th>Size</th><th>Confidence</th><th>Review</th></tr></thead><tbody>${rows.map(({ d, p }) => `
-      <tr data-pid="${p.id}" class="${live(d) ? '' : 'rejected'} ${p.id === S.pointId ? 'sel' : ''}">
+      <tr data-pid="${esc(p.id)}" class="${live(d) ? '' : 'rejected'} ${p.id === S.pointId ? 'sel' : ''}">
         <td><b class="insp-mono">${esc(p.position_code)}</b><div class="insp-muted">${describe(p)}</div></td>
         <td>${esc(label(d.class))}</td><td>${catBadge(catOf(d), d.severity == null && d.review_status === 'pending')}</td>
         <td>${d.trend ? `<span class="insp-pill ${d.trend === 'worsening' ? 'bad' : d.trend === 'new' ? 'info' : ''}">${esc(d.trend)}</span>` : '—'}</td>

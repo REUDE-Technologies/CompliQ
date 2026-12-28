@@ -87,8 +87,9 @@ export function textProblem(label: string, value: string, kind: "short" | "long"
   return null;
 }
 
-// Fields of the dashboard JSON store that the pages put inside HTML attributes (onclick='...', class="...", fill="...").
-const ATTRIBUTE_KEYS = /^(id|.*Id|color|colour|severity|status|priority|type|cls|class|anomClass|stroke|fill)$/;
+// Fields of the dashboard JSON store that the pages put inside HTML attributes (onclick='...', class="...", fill="...",
+// style="width:<health>%"). Only text values are checked: a numeric health is always fine.
+const ATTRIBUTE_KEYS = /^(id|.*Id|color|colour|severity|status|priority|type|cls|class|anomClass|stroke|fill|health)$/;
 const SAFE_ATTRIBUTE = /^[\p{L}\p{N} _.:#%,+&()\/-]*$/u;
 const IMAGE_DATA_URL = /^data:image\/(png|jpe?g|webp|gif|bmp);base64,[A-Za-z0-9+/=\s]*$/;
 

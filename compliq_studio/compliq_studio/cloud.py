@@ -345,6 +345,20 @@ TURBINE_FIELDS: dict[str, tuple[str, str, float | None, float | None]] = {
 }
 FIELD_LABELS = {k: v[0] for k, v in TURBINE_FIELDS.items()}
 _MARKUP = re.compile(r"[<>]|javascript:|on\w+\s*=", re.I)
+# The dashboard Worker's checkText rules for short text (compliq-cloudflare/src/auth.ts, textProblem): turbine text
+# written here must pass the same check as text saved through the Worker.
+_UNSAFE_SHORT = re.compile(r"[<>\"`\\\x00-\x1f\x7f]")
+_WORKER_MARKUP = re.compile(r"<\s*[a-z!/?]|javascript\s*:", re.I)
+
+
+def text_problem(label: str, value: Any) -> str | None:
+    """The Worker's message for short text it would refuse, or None when the value is safe to store."""
+    v = "" if value is None else str(value)
+    if _UNSAFE_SHORT.search(v):
+        return f"{label} cannot contain < > \" ` \\ or control characters."
+    if _WORKER_MARKUP.search(v):
+        return f"{label} cannot contain HTML or script."
+    return None
 
 
 def _same(a: Any, b: Any) -> bool:
@@ -678,6 +692,13 @@ class Cloud:
             problems.append("blade length (m) is required")
         if len(serials) != 3 or not all(serials):
             problems.append("all three blade serials (A, B, C) are required")
+        # New text is checked like the Worker's checkText; values already in the database are left as they are.
+        new_text = [("Turbine code", code), ("Name", t.get("name") or code)] + [
+            (FIELD_LABELS[k], t.get(k)) for k in ("site", "state", "manufacturer", "model")]
+        problems += [p for p in (text_problem(label, v) for label, v in new_text) if p]
+        serial_problems = {i: p for i, p in ((i, text_problem(f"Blade {'ABC'[i - 1]} serial", s))
+                                             for i, s in enumerate(serials[:3], start=1)) if p}
+        problems += list(serial_problems.values())
         rows = self.d1.query("SELECT id FROM turbines WHERE org_id = ? AND code = ?", [org_id, code])
         stmts: list[tuple[str, list[Any]]] = []
         if rows:
@@ -685,6 +706,9 @@ class Cloud:
             have = {r["blade"] for r in self.d1.query("SELECT blade FROM blades WHERE turbine_id = ?", [tid])}
             if len(have) < 3 and (len(serials) != 3 or not all(serials)):
                 raise CloudError(f"{code} has no blade serials in the database yet; enter all three.")
+            bad = [p for i, p in serial_problems.items() if i not in have]      # only serials that get written
+            if bad:
+                raise CloudError(f"Cannot save the blade serials of {code}: " + "; ".join(bad))
             for i, s in enumerate(serials, start=1):
                 if i not in have and s:
                     stmts.append(("INSERT INTO blades (turbine_id, blade, serial) VALUES (?, ?, ?)", [tid, i, s]))
