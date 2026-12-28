@@ -993,6 +993,7 @@ function rgTocPage(doc, toc, tocPage) {
 /* ── main entry point (Download report button) ─────────────────── */
 
 let RG_BUSY = false;
+const RG_PHOTO_POOL = 5;   // station photos downloaded at the same time while a report is built
 
 async function generatePDFReport() {
   if (RG_BUSY) return;
@@ -1030,24 +1031,40 @@ async function generatePDFReport() {
     const stationCount = Object.values(bySide).reduce((n, m) => n + m.size, 0);
 
     await rgCanvasFont();   // photo labels are drawn in Roboto Bold
-    /* Load photos one station at a time. */
+    /* Load station photos a few at a time (RG_PHOTO_POOL). Each is stored by its station key, and the PDF is laid out
+       from those keys in blade / side / station order below, so the order on paper does not depend on which photo
+       arrives first. */
     const art = {};      // `${blade}-${side}-${index}` -> rendered station
     if (g97) {
-      let done = 0;
+      const jobs = [];
       for (const b of sel.blades) {
         for (const side of sel.sides) {
           for (const [index, list] of [...bySide[`${b}|${side}`].entries()].sort((x, y) => x[0] - y[0])) {
-            done += 1;
-            progress(`Loading photos ${done}/${stationCount}…`);
+            jobs.push({ b, side, index, list });
+          }
+        }
+      }
+      let done = 0;
+      let next = 0;
+      const worker = async () => {
+        while (next < jobs.length) {
+          const { b, side, index, list } = jobs[next++];
+          done += 1;
+          progress(`Loading photos ${done}/${stationCount}…`);
+          try {
             const photo = await rgStationPhoto(b, side, index);
             if (!photo) continue;
             STATION_ASPECT[`${b}-${side}-${index}`] = photo.bmp.width / photo.bmp.height;
             const boxes = (STATION_BOXES.byKey[`${b}-${side}-${index}`] || []).filter(x => Array.isArray(x.bbox_norm));
             art[`${b}-${side}-${index}`] = rgRenderStation(photo, boxes, list, findingsForStation(b, side, index));
             photo.bmp.close?.();
+          } catch (err) {
+            next = jobs.length;   // stop the other workers too, as the one-at-a-time loop did
+            throw err;
           }
         }
-      }
+      };
+      await Promise.all(Array.from({ length: Math.min(RG_PHOTO_POOL, jobs.length) }, worker));
     }
 
     progress('Building PDF…');
