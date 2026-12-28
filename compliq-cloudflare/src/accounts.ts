@@ -264,8 +264,10 @@ accounts.get("/data/:key", async (c) => {
   const orgId = isGlobalAdmin(u) && c.req.query("org_id") ? str(c.req.query("org_id"), 64) : u.org_id;
   const row = await c.env.DB.prepare("SELECT r2_key, version FROM fleet_data WHERE org_id = ? AND key = ?")
     .bind(orgId, key).first<{ r2_key: string; version: number }>();
-  const obj = row ? await c.env.FILES.get(row.r2_key) : null;
-  if (!row || !obj) return c.json(null);
+  if (!row) return c.json(null);
+  const obj = await c.env.FILES.get(row.r2_key);
+  // The ETag is the store's version; the dashboard sends it back as If-Match when it saves.
+  if (!obj) return c.json(null, 200, { etag: `"v${row.version}"` });
   return new Response(obj.body, { headers: { "content-type": "application/json", etag: `"v${row.version}"` } });
 });
 
@@ -284,19 +286,43 @@ accounts.put("/data/:key", async (c) => {
   if (unsafe) fail(400, `Not saved: ${unsafe}`);
 
   const db = c.env.DB;
-  const row = await db.prepare("SELECT version FROM fleet_data WHERE org_id = ? AND key = ?").bind(u.org_id, key).first<{ version: number }>();
-  // Optional: send If-Match with the ETag from GET so two people saving at once do not overwrite each other.
-  const ifMatch = c.req.header("if-match");
-  if (ifMatch && row && ifMatch !== `"v${row.version}"`)
-    return c.json({ error: "Someone else saved changes after you loaded this data. Reload and try again.", version: row.version }, 412);
-  const r2Key = `org/${u.org_id}/data/${key}.json`;
+  // If-Match "v<n>": save only if the store is still version n (Cloudflare may weaken the ETag to W/"v<n>").
+  // If-None-Match *: save only if there is no store yet. Neither: overwrite (older pages that send no header).
+  const ifMatch = c.req.header("if-match")?.trim().replace(/^W\//, "");
+  const createOnly = c.req.header("if-none-match")?.trim() === "*";
+  const conflict = () =>
+    c.json({ error: "Someone else saved changes after you loaded this data. Reload and try again." }, 412);
+  const row = await db.prepare("SELECT r2_key, version FROM fleet_data WHERE org_id = ? AND key = ?")
+    .bind(u.org_id, key).first<{ r2_key: string; version: number }>();
+  if (ifMatch && (!row || ifMatch !== `"v${row.version}"`)) return conflict();
+  if (createOnly && row) return conflict();
+
+  // Every save is a new R2 object, and one D1 statement switches the row to it and bumps the version. The version
+  // check and the switch are therefore atomic, and a reader never gets new content with an old version (or the reverse).
+  const r2Key = `org/${u.org_id}/data/${key}-${crypto.randomUUID()}.json`;
   await c.env.FILES.put(r2Key, text, { httpMetadata: { contentType: "application/json" } });
-  const version = (row?.version ?? 0) + 1;
-  await db.prepare(
-    `INSERT INTO fleet_data (org_id, key, r2_key, bytes, version, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT (org_id, key) DO UPDATE SET bytes = excluded.bytes, version = excluded.version,
-       updated_at = excluded.updated_at, updated_by = excluded.updated_by`)
-    .bind(u.org_id, key, r2Key, text.length, version, now(), u.id).run();
+  const stamp = now();
+  const saved = ifMatch
+    ? await db.prepare(
+        `UPDATE fleet_data SET r2_key = ?, bytes = ?, version = version + 1, updated_at = ?, updated_by = ?
+          WHERE org_id = ? AND key = ? AND version = ? RETURNING version`)
+        .bind(r2Key, text.length, stamp, u.id, u.org_id, key, row!.version).first<{ version: number }>()
+    : await db.prepare(
+        `INSERT INTO fleet_data (org_id, key, r2_key, bytes, version, updated_at, updated_by) VALUES (?, ?, ?, ?, 1, ?, ?)
+         ON CONFLICT (org_id, key) DO ${createOnly ? "NOTHING" : `UPDATE SET r2_key = excluded.r2_key, bytes = excluded.bytes,
+           version = fleet_data.version + 1, updated_at = excluded.updated_at, updated_by = excluded.updated_by`}
+         RETURNING version`)
+        .bind(u.org_id, key, r2Key, text.length, stamp, u.id).first<{ version: number }>();
+  if (!saved) {
+    await c.env.FILES.delete(r2Key);              // lost the race: someone saved in between
+    return conflict();
+  }
+  const version = saved.version;
+  // The previous object is no longer referenced. Remove it a little later so a download already under way can finish.
+  if (row && row.r2_key !== r2Key) {
+    const old = row.r2_key;
+    c.executionCtx.waitUntil(new Promise((r) => setTimeout(r, 20_000)).then(() => c.env.FILES.delete(old)).catch(() => {}));
+  }
   c.header("etag", `"v${version}"`);
   return c.json({ success: true, version });
 });

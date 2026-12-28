@@ -212,6 +212,8 @@ function handleLogout() {
   }
   
   localStorage.removeItem(SESSION_KEY);
+  // Ends the server session too (it stayed valid until it expired) and removes cached server data from this browser.
+  window.CompliQApi?.logout();
   window.location.href = 'index.html';
 }
 
@@ -330,7 +332,9 @@ function saveDB(db) {
 }
 
 // ── Other organizations: API-backed fleet, never the demo data ──
-const ORG_FLEET_SYNC = { readOnly: false, timer: 0, pending: null };
+// etag: version of the store this page loaded, sent back as If-Match so a save never overwrites a colleague's newer
+// one. loadFailed: the store did not load, so this page must never save its (cached or empty) copy over it.
+const ORG_FLEET_SYNC = { readOnly: false, timer: 0, pending: null, etag: null, empty: false, loadFailed: false, warned: false, saving: false };
 
 function emptyFleetDb() {
   return { turbines: [], defects: [], manualRecords: [], inspectionLogs: [] };
@@ -378,13 +382,18 @@ async function loadOrgDB() {
   if (ORG_VIEW.all) return loadAllOrgsDB();
   let db = null;
   try {
-    db = normalizeFleetDb(await window.CompliQApi.request(`/data/${DB_KEY}${orgViewQuery()}`));
+    const loaded = await window.CompliQApi.requestWithEtag(`/data/${DB_KEY}${orgViewQuery()}`);
+    db = normalizeFleetDb(loaded.data);
+    ORG_FLEET_SYNC.etag = loaded.etag;
+    ORG_FLEET_SYNC.empty = loaded.data == null;
+    ORG_FLEET_SYNC.loadFailed = false;
   } catch (err) {
     if (err?.status === 401 || !window.CompliQApi.hasSession()) {
       redirectToLogin();
       return null;
     }
     console.error('Could not load fleet data:', err?.message || err);
+    ORG_FLEET_SYNC.loadFailed = true;
     db = readOrgFleetCache();
     showToast(db ? 'Could not reach the server. Showing the copy saved in this browser.' : 'Could not load your fleet data from the server.', 'error');
   }
@@ -437,6 +446,11 @@ async function loadAllOrgsDB() {
 }
 
 function queueOrgFleetSave(db) {
+  if (ORG_FLEET_SYNC.loadFailed) {
+    if (!ORG_FLEET_SYNC.warned) showToast('Changes are not saved: your fleet data did not load from the server. Reload the page to try again.', 'error');
+    ORG_FLEET_SYNC.warned = true;
+    return;
+  }
   if (ORG_FLEET_SYNC.readOnly || !window.CompliQApi?.hasSession()) return;
   ORG_FLEET_SYNC.pending = db;
   clearTimeout(ORG_FLEET_SYNC.timer);
@@ -444,11 +458,18 @@ function queueOrgFleetSave(db) {
 }
 
 async function flushOrgFleetSave() {
+  // One save at a time: each one needs the version the previous one returned. A save queued meanwhile runs after.
+  if (ORG_FLEET_SYNC.saving) return;
   const db = ORG_FLEET_SYNC.pending;
   ORG_FLEET_SYNC.pending = null;
-  if (!db || ORG_FLEET_SYNC.readOnly) return;
+  if (!db || ORG_FLEET_SYNC.readOnly || ORG_FLEET_SYNC.loadFailed) return;
+  ORG_FLEET_SYNC.saving = true;
   try {
-    await window.CompliQApi.request(`/data/${DB_KEY}`, { method: 'PUT', body: JSON.stringify(db) });
+    // If-Match: only if the store is still the version this page loaded. If-None-Match: * when it had none yet.
+    const headers = ORG_FLEET_SYNC.etag ? { 'If-Match': ORG_FLEET_SYNC.etag }
+      : ORG_FLEET_SYNC.empty ? { 'If-None-Match': '*' } : {};
+    const result = await window.CompliQApi.request(`/data/${DB_KEY}`, { method: 'PUT', headers, body: JSON.stringify(db) });
+    if (result?.version != null) ORG_FLEET_SYNC.etag = `"v${result.version}"`;
   } catch (err) {
     if (err?.status === 403) {
       // Read-only roles (e.g. Viewer) may look but not save; stay quiet and stop trying for this page load.
@@ -459,6 +480,9 @@ async function flushOrgFleetSave() {
     if (err?.status === 401) { redirectToLogin(); return; }
     console.error('Could not save fleet data:', err?.message || err);
     showToast(`Fleet changes could not be saved to the server: ${err?.message || 'unknown error'}`, 'error');
+  } finally {
+    ORG_FLEET_SYNC.saving = false;
+    if (ORG_FLEET_SYNC.pending) flushOrgFleetSave();
   }
 }
 

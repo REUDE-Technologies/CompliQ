@@ -4,7 +4,7 @@
   const base = String(window.COMPLIQ_API_BASE_URL || '').replace(/\/$/, '');
   const TOKEN_KEY = 'compliq_api_token';
 
-  async function request(route, options = {}) {
+  async function send(route, options = {}) {
     const headers = new Headers(options.headers || {});
     if (options.body !== undefined && !(options.body instanceof FormData)) headers.set('Content-Type', 'application/json');
     const token = sessionStorage.getItem(TOKEN_KEY);
@@ -22,7 +22,17 @@
       error.status = response.status;
       throw error;
     }
-    return payload;
+    return { payload, response };
+  }
+
+  async function request(route, options = {}) {
+    return (await send(route, options)).payload;
+  }
+
+  /** Same as request(), plus the response's ETag (the data store's version), for saving back with If-Match. */
+  async function requestWithEtag(route, options = {}) {
+    const { payload, response } = await send(route, options);
+    return { data: payload, etag: response.headers.get('etag') };
   }
 
   async function login(credentials) {
@@ -32,13 +42,34 @@
     return result;
   }
 
+  // Copies of server data that pages keep in this browser. Signing out removes them so the next person on this
+  // computer cannot read them. REUDE's own fleet ('reude_fleet_db' with no suffix) lives only in this browser and
+  // is never removed here; neither are solar stores, CAT overrides or saved anomaly boxes.
+  const SERVER_CACHE_KEYS = ['compliq_users', 'compliq_orgs', 'compliq_admin_overview_cache'];
+  const SERVER_CACHE_PREFIXES = ['reude_fleet_db:'];
+
+  function clearServerCaches() {
+    try {
+      for (const key of SERVER_CACHE_KEYS) localStorage.removeItem(key);
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const key = localStorage.key(i);
+        if (key && SERVER_CACHE_PREFIXES.some(prefix => key.startsWith(prefix))) localStorage.removeItem(key);
+      }
+    } catch (_) {}
+  }
+
   async function logout() {
-    try { await request('/auth/logout', { method: 'POST' }); } catch (_) {}
+    // Pages navigate away right after calling this, often without waiting. keepalive lets the request finish after
+    // the page is gone, and the token is dropped straight away (sessionStorage outlives a same-tab navigation).
+    const done = request('/auth/logout', { method: 'POST', keepalive: true }).catch(() => {});
     sessionStorage.removeItem(TOKEN_KEY);
+    clearServerCaches();
+    await done;
   }
 
   window.CompliQApi = {
     request,
+    requestWithEtag,
     login,
     logout,
     hasSession: () => Boolean(sessionStorage.getItem(TOKEN_KEY)),
