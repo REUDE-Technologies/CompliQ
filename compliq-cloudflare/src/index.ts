@@ -6,6 +6,7 @@ import { accounts } from "./accounts";
 import { admin } from "./admin";
 import { inspections } from "./inspections";
 import { clients } from "./clients";
+import { demo } from "./demo";
 import { sendStoredFile } from "./files";
 
 const app = new Hono<Env>();
@@ -33,6 +34,7 @@ app.route("/api", accounts);
 app.route("/api/admin", admin);
 app.route("/api", inspections);
 app.route("/api", clients); // after inspections: its sign-in and wind-sector checks cover /clients and /turbines/*
+app.route("/api", demo);    // POST /demo-requests from the landing page's "Book Your Demo" form (no sign-in)
 app.all("/api/*", (c) => c.json({ error: "API route not found." }, 404));
 
 // Files that were public on Vercel but hold client data: now only for signed-in users.
