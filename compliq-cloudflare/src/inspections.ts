@@ -2,6 +2,7 @@
 import { Hono } from "hono";
 import { type Env, type C, type User, requireUser, isGlobalAdmin, canReview, now, fail, readJson } from "./auth";
 import { sha256 } from "./security";
+import { readBodyCapped } from "./body";
 import { sendStoredFile } from "./files";
 
 export const inspections = new Hono<Env>();
@@ -346,8 +347,8 @@ inspections.put("/inspections/:id/images/:code", async (c) => {
     "SELECT id, image_key, image_sha256 FROM inspection_points WHERE inspection_id = ? AND position_code = ?")
     .bind(insp.id, c.req.param("code")).first<{ id: number; image_key: string | null; image_sha256: string }>();
   if (!p?.image_key) return c.json({ error: "This point has no image" }, 404);
-  const body = await c.req.arrayBuffer();
-  if (body.byteLength > 2_000_000) return c.json({ error: "Image over 2 MB; re-export at 1,600 px" }, 413);
+  const body = await readBodyCapped(c.req.raw, 2_000_000);   // stops reading at the cap, even without Content-Length
+  if (body === null) return c.json({ error: "Image over 2 MB; re-export at 1,600 px" }, 413);
   const hash = await sha256(body);
   if (hash !== p.image_sha256) return c.json({ error: "Checksum does not match manifest" }, 400);
   await c.env.FILES.put(p.image_key, body, { httpMetadata: { contentType: "image/webp" }, sha256: hash });

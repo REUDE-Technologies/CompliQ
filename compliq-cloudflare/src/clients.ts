@@ -4,6 +4,7 @@
 // "/clients/*", "/turbines/*"), which index.ts mounts before this router.
 import { Hono } from "hono";
 import { type Env, type C, type User, isGlobalAdmin, fail, readJson, str, checkText } from "./auth";
+import { readBodyCapped } from "./body";
 
 export const clients = new Hono<Env>();
 
@@ -118,9 +119,9 @@ clients.put("/turbines/:id/cover", async (c) => {
   if (!isGlobalAdmin(u)) fail(403, ADMIN_ONLY);
   const turbine = await ownedTurbine(c, u);
   if (!turbine) fail(404, "Turbine not found.");
-  if (Number(c.req.header("content-length") ?? 0) > MAX_COVER_BYTES) fail(413, "The photo is over 5 MB. Please use a smaller one.");
-  const body = new Uint8Array(await c.req.arrayBuffer());
-  if (body.byteLength > MAX_COVER_BYTES) fail(413, "The photo is over 5 MB. Please use a smaller one.");
+  const buf = await readBodyCapped(c.req.raw, MAX_COVER_BYTES);   // stops reading at the cap, even without Content-Length
+  if (buf === null) fail(413, "The photo is over 5 MB. Please use a smaller one.");
+  const body = new Uint8Array(buf!);
   const kind = imageType(body);
   if (!kind) fail(422, "The cover photo must be a JPEG or PNG image.");
   const key = `org/${turbine!.org_id}/turbines/${turbine!.id}/cover.${kind!.ext}`;

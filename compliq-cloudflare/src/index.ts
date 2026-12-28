@@ -72,9 +72,25 @@ app.all("*", async (c) => {
   return new Response(res.body, res);               // copy: asset responses have read-only headers
 });
 
+// D1 refusing work because of its own limits (daily rows read/written, storage size, overload, too many queries
+// in one request), as opposed to a bug or an ordinary SQL error such as a UNIQUE constraint.
+const D1_SOURCE = /\bD1\b|\bD1_ERROR\b/i;
+const D1_LIMIT = /overloaded|exceeded|too many (api )?requests|requests queued|rows (read|written)|\blimit\b/i;
+const SQL_ERROR = /constraint|syntax|no such|too many (sql )?(variables|terms|columns)|too big|mismatch|SQLITE_(?!BUSY|FULL)/i;
+const isD1LimitError = (err: unknown) => {
+  const messages: string[] = [];
+  for (let e: unknown = err, depth = 0; e && depth < 3; e = (e as { cause?: unknown }).cause, depth++)
+    messages.push(e instanceof Error ? e.message : String(e));
+  const text = messages.join(" | ");
+  return D1_SOURCE.test(text) && D1_LIMIT.test(text) && !SQL_ERROR.test(text);
+};
+
 app.onError((err, c) => {
   if (err instanceof HTTPException) return err.getResponse();
   console.error("API error:", err instanceof Error ? err.message : err);
+  if (isD1LimitError(err))
+    return c.json({ error: "The database is busy or over its limit. Please try again in a few minutes." }, 503,
+      { "Retry-After": "300" });
   return c.json({ error: "The server could not complete that request." }, 500);
 });
 
