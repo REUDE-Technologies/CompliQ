@@ -858,10 +858,7 @@ class Cloud:
             raise CloudError("This inspection ID is already used by another organization. Start it as a new "
                              "inspection in the tool and approve it again.")
         if existing and existing[0]["status"] == "published":
-            emit({"phase": "done", "message": "Already published"})
-            return {"status": "published", "inspection_id": iid, "already_published": True,
-                    "org_id": org_id, "turbine_code": manifest["turbine_code"], "images_sent": 0,
-                    "images_already_there": manifest["image_count"]}
+            return self._already_published(iid, org_id, existing[0]["turbine_id"], manifest, emit)
         if existing and existing[0]["status"] == "failed":
             raise CloudError(DISCARDING)
         emit({"phase": "turbine", "message": f"Checking turbine {turbine['code']}"})
@@ -945,6 +942,9 @@ class Cloud:
                              d.get("severity_reason"), "reviewer" if d.get("source") == "reviewer" else "model",
                              rec["position_code"]])
         stmts: list[tuple[str, list[Any]]]
+        # Every write of points and findings below runs only while the row is still a draft: a run that lost a race
+        # to another laptop's publish (or to a discard) then writes nothing, and its publish step finds out.
+        still_uploading = "EXISTS (SELECT 1 FROM inspections WHERE id = ? AND status = 'uploading')"
         if draft:
             # only a draft that is still a draft: a publish or a discard on another laptop may have happened while
             # the images were going up
@@ -956,8 +956,8 @@ class Cloud:
             if not claimed:
                 return self._not_a_draft_any_more(iid, org_id, manifest, emit)
             # Only what changed is rewritten: the findings of an earlier attempt go, points no longer in the package
-            # go, unchanged points stay as they are. Each DELETE runs only while the row is still a draft.
-            still_draft = " AND EXISTS (SELECT 1 FROM inspections WHERE id = ? AND status = 'uploading')"
+            # go, unchanged points stay as they are.
+            still_draft = " AND " + still_uploading
             have = {r["position_code"]: r for r in self.d1.query(
                 f"SELECT id, {', '.join(point_cols[1:])} FROM inspection_points WHERE inspection_id = ?", [iid])}
             codes = {p[1] for p in points}
@@ -975,10 +975,10 @@ class Cloud:
                    VALUES (?, ?, ?, ?, 'uploading', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT (id) DO NOTHING""", head)]
         stmts += _multi_row(
-            f"INSERT INTO inspection_points ({', '.join(point_cols)}) VALUES ",
+            f"INSERT INTO inspection_points ({', '.join(point_cols)}) SELECT * FROM (VALUES ",
             "(" + ", ".join("?" * len(point_cols)) + ")", points,
-            " ON CONFLICT (inspection_id, position_code) DO UPDATE SET "
-            + ", ".join(f"{c} = excluded.{c}" for c in point_cols[2:]))
+            f") WHERE {still_uploading} ON CONFLICT (inspection_id, position_code) DO UPDATE SET "
+            + ", ".join(f"{c} = excluded.{c}" for c in point_cols[2:]), fixed=[iid])
         stmts += _multi_row(
             """INSERT INTO detections (id, point_id, inspection_id, class, confidence, x_min, y_min, x_max, y_max,
                  length_mm, width_mm, severity_suggested, severity_reason, source)
@@ -988,7 +988,8 @@ class Cloud:
             "({seq}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", dets,
             """) v JOIN inspection_points p ON p.inspection_id = ? AND p.position_code = v.column14
                 WHERE NOT EXISTS (SELECT 1 FROM detections d WHERE d.id = v.column2 AND d.inspection_id = ?)
-                ORDER BY v.column1""", fixed=[iid, iid])
+                  AND """ + still_uploading + """
+                ORDER BY v.column1""", fixed=[iid, iid, iid])
         try:
             for i in range(0, len(stmts), BATCH_SIZE):
                 if cancel.is_set():
@@ -1037,12 +1038,20 @@ class Cloud:
         trends_error = self._recompute_trends_safely(turbine_id, skip=iid)
         if trends_error:
             result["trends_error"] = trends_error
-        # Photos dropped in review (the point is no longer inspected, so no row points at them) leave R2. Only
-        # those exact keys of this inspection; a failure just leaves them, as before.
+        # Photos dropped in review leave R2: only those exact keys of this inspection, and only when no row of the
+        # published inspection points at them (what was published decides, not this package). A failure, or not
+        # being sure, just leaves them, as before.
         dropped = [key(r["position_code"]) for r in records
                    if r["status"] != "inspected" and key(r["position_code"]) in in_r2]
         if dropped:
-            self.r2.delete_many(dropped)
+            try:
+                used = {r["image_key"] for r in self.d1.query(
+                    "SELECT image_key FROM inspection_points WHERE inspection_id = ? AND image_key IS NOT NULL", [iid])}
+            except CloudError:
+                used = None
+            dropped = [k for k in dropped if used is not None and k not in used]
+            if dropped:
+                self.r2.delete_many(dropped)
         emit({"phase": "done", **result})
         return result
 
@@ -1051,11 +1060,23 @@ class Cloud:
         or discarded / being discarded (then it must not be published)."""
         row = self.inspection_row(iid)
         if row and row["status"] == "published" and row["org_id"] == org_id:
-            emit({"phase": "done", "message": "Already published"})
-            return {"status": "published", "inspection_id": iid, "already_published": True,
-                    "org_id": org_id, "turbine_code": manifest["turbine_code"], "images_sent": 0,
-                    "images_already_there": manifest["image_count"]}
+            return self._already_published(iid, org_id, row["turbine_id"], manifest, emit)
         raise CloudError(DISCARDING)
+
+    def _already_published(self, iid: str, org_id: str, turbine_id: str | None, manifest: dict,
+                           emit: Progress) -> dict[str, Any]:
+        """The inspection is published: by another laptop, or by an earlier attempt of this one whose answer never
+        arrived. In the second case nothing relabelled the turbine's later inspections, so that is done here (it
+        changes nothing when it was already done)."""
+        result = {"status": "published", "inspection_id": iid, "already_published": True,
+                  "org_id": org_id, "turbine_code": manifest["turbine_code"], "images_sent": 0,
+                  "images_already_there": manifest["image_count"]}
+        if turbine_id:
+            trends_error = self._recompute_trends_safely(turbine_id)
+            if trends_error:
+                result["trends_error"] = trends_error
+        emit({"phase": "done", "message": "Already published"})
+        return result
 
     # ---- trend labels ---------------------------------------------------------
     def _trend_statement(self, turbine_id: str, inspection_id: str, inspection_date: str) -> tuple[str, list[Any]]:
@@ -1165,11 +1186,20 @@ class Cloud:
         stmts += _multi_row(
             """INSERT INTO inspection_points (inspection_id, position_code, component, blade, side, point, zone,
                  distance_m, status, reason, image_key, image_sha256, image_width, image_height, image_uploaded,
-                 detection_count""" + (", analysis_status) VALUES " if with_status else ") VALUES "),
+                 detection_count""" + (", analysis_status)" if with_status else ")") + " SELECT * FROM (VALUES ",
             "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0" + (", ?)" if with_status else ")"), points,
-            " ON CONFLICT (inspection_id, position_code) DO NOTHING")
+            ") WHERE EXISTS (SELECT 1 FROM inspections WHERE id = ? AND status = 'uploading')"
+            " ON CONFLICT (inspection_id, position_code) DO NOTHING", fixed=[inspection_id])
+        # the last statement reads the status back: a publish or discard on another laptop meanwhile is reported
+        stmts.append(("SELECT status FROM inspections WHERE id = ?", [inspection_id]))
+        last: list[list[dict]] = []
         for i in range(0, len(stmts), BATCH_SIZE):
-            self.d1.batch(stmts[i:i + BATCH_SIZE])
+            last = self.d1.batch(stmts[i:i + BATCH_SIZE])
+        status = last[-1][0]["status"] if last and last[-1] else None
+        if status == "published":
+            raise CloudError("This inspection is already published; it cannot become a draft again.")
+        if status != "uploading":
+            raise CloudError(DISCARDING)
 
     def discard_draft(self, inspection_id: str, by: str | None, org_id: str | None = None,
                       progress: Progress | None = None, cancel: threading.Event | None = None) -> dict[str, Any]:

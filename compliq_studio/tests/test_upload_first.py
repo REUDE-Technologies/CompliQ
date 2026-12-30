@@ -344,3 +344,104 @@ def test_batches_sent_twice_change_nothing(cfg, sample_dir, fake_cloud, monkeypa
     assert q(db, "SELECT COUNT(*) FROM inspections") == [(0,)]
     assert [r[0] for r in q(db, "SELECT type FROM activity_events ORDER BY id")] == [
         "inspection_uploaded", "inspection_published", "inspection_deleted"]
+
+
+
+def run_sql(db, sql, *args):
+    con = sqlite3.connect(db)
+    try:
+        con.execute(sql, args)
+        con.commit()
+    finally:
+        con.close()
+
+
+def approved_draft(cfg, sample_dir, cloud, drop=None):
+    """An upload-first draft whose model run is approved, ready to publish. drop: a point the reviewer fails."""
+    from compliq_studio.review import apply_action
+
+    res = ingest_inspection(req(sample_dir), cfg, cloud)
+    ws = Workspace(cfg.output_dir, res["workspace"])
+    run = run_inspection(demo_request(sample_dir), cfg)
+    if drop:
+        apply_action(ws, cfg, drop, "fail", by="SK", reason="blurred")
+    bulk_approve(ws, "SK", only_clean=False)
+    approve_package(ws, cfg, "SK")
+    return res["inspection_id"], ws, run
+
+
+def test_a_publish_that_loses_the_race_after_its_claim_writes_nothing(cfg, sample_dir, fake_cloud, monkeypatch):
+    """This laptop claims the draft, then another laptop publishes it first: this run must not rewrite the
+    published points or add findings to them, and it reports 'Already published'."""
+    from compliq_studio import cloud as cloud_mod
+
+    cs, _, db = fake_cloud
+    cloud = Cloud(cs)
+    iid, ws, run = approved_draft(cfg, sample_dir, cloud)
+    assert run["detections"] > 0
+    real = cloud_mod.D1.query
+
+    def query(self, sql, params=()):
+        out = real(self, sql, params)
+        if sql.lstrip().startswith("UPDATE inspections SET org_id") and out:   # just after this run's claim
+            run_sql(db, "UPDATE inspection_points SET reason = 'other laptop' WHERE inspection_id = ?", iid)
+            run_sql(db, "UPDATE inspections SET status = 'published', published_at = '2026-01-01T00:00:00.000Z' "
+                        "WHERE id = ?", iid)
+        return out
+
+    monkeypatch.setattr(cloud_mod.D1, "query", query)
+    out = cloud.upload(ws.package_dir, "org-acme", TURBINE, "SK", None)
+    assert out["already_published"]
+    assert q(db, "SELECT COUNT(*) FROM detections WHERE inspection_id = ?", iid) == [(0,)]
+    assert q(db, "SELECT DISTINCT reason FROM inspection_points WHERE inspection_id = ?", iid) == [("other laptop",)]
+    assert q(db, "SELECT status, published_at FROM inspections WHERE id = ?", iid) == \
+        [("published", "2026-01-01T00:00:00.000Z")]
+    assert q(db, "SELECT COUNT(*) FROM activity_events WHERE type = 'inspection_published'") == [(0,)]
+    assert len(cloud.r2.list_keys(f"org/org-acme/insp/{iid}/")) == 258
+
+
+def test_a_draft_rewrite_reports_a_publish_that_happened_meanwhile(cfg, sample_dir, fake_cloud, monkeypatch):
+    """Uploading the photos again while another laptop publishes the draft: no point is written into the
+    published inspection and the upload says it is published instead of succeeding."""
+    from compliq_studio import cloud as cloud_mod
+
+    cs, _, db = fake_cloud
+    cloud = Cloud(cs)
+    iid = ingest_inspection(req(sample_dir), cfg, cloud)["inspection_id"]
+    run_sql(db, "DELETE FROM inspection_points WHERE inspection_id = ? AND position_code = 'B1-SS-02'", iid)
+    real = cloud_mod.D1.query
+
+    def query(self, sql, params=()):
+        out = real(self, sql, params)
+        if sql.lstrip().startswith("UPDATE inspections SET turbine_id") and out:   # just after the draft's claim
+            run_sql(db, "UPDATE inspections SET status = 'published', published_at = '2026-01-01T00:00:00.000Z' "
+                        "WHERE id = ?", iid)
+        return out
+
+    monkeypatch.setattr(cloud_mod.D1, "query", query)
+    with pytest.raises(CloudError, match="already published"):
+        ingest_inspection(req(sample_dir), cfg, cloud)
+    assert q(db, "SELECT COUNT(*) FROM inspection_points WHERE inspection_id = ?", iid) == [(257,)]
+
+
+def test_a_dropped_photo_that_the_published_rows_still_use_is_kept(cfg, sample_dir, fake_cloud, monkeypatch):
+    """This package dropped B1-SS-02, but another laptop wrote it back as inspected before this run published:
+    the photo the published point shows must stay in R2."""
+    from compliq_studio import cloud as cloud_mod
+
+    cs, _, db = fake_cloud
+    cloud = Cloud(cs)
+    iid, ws, _ = approved_draft(cfg, sample_dir, cloud, drop="B1-SS-02")
+    photo = f"org/org-acme/insp/{iid}/B1-SS-02.webp"
+    real = cloud_mod.D1.batch
+
+    def batch(self, statements):
+        if any("'inspection_published'" in sql for sql, _ in statements):   # the other laptop's rows land first
+            run_sql(db, "UPDATE inspection_points SET status = 'inspected', reason = NULL, image_key = ? "
+                        "WHERE inspection_id = ? AND position_code = 'B1-SS-02'", photo, iid)
+        return real(self, statements)
+
+    monkeypatch.setattr(cloud_mod.D1, "batch", batch)
+    out = cloud.upload(ws.package_dir, "org-acme", TURBINE, "SK", None)
+    assert out["status"] == "published" and not out.get("already_published")
+    assert photo in cloud.r2.list_keys(f"org/org-acme/insp/{iid}/")
