@@ -521,7 +521,11 @@ class Cloud:
             try:
                 self.d1.query("SELECT analysis_status FROM inspection_points LIMIT 0")
                 self._has_analysis = True
-            except CloudError:
+            except CloudError as e:
+                # Remember only the database's own answer. A network or server failure is not cached (the next call
+                # asks again), so a passing outage can't leave the app thinking the migration is missing.
+                if "no such column" not in str(e).lower():
+                    return False
                 self._has_analysis = False
         return self._has_analysis
 
