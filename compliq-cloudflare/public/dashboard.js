@@ -416,19 +416,38 @@ async function loadOrgDB() {
 async function loadAllOrgsDB() {
   const combined = emptyFleetDb();
   let nextId = 1;
-  for (const org of ORG_VIEW.orgs) {
+  const orgs = ORG_VIEW.orgs;
+  const subs = new Array(orgs.length).fill(null);
+  let signedOut = false;
+  // One organization's fleet store plus its Inspection Studio turbines (the turbine list itself is one shared request).
+  const loadOne = async (org) => {
     let sub = null;
     // REUDE (platform org): only its real Inspection Studio turbines. Its fleet store is the hardcoded demo fleet,
     // which "All organizations" leaves out.
     if (!org.isPlatform) try {
       sub = normalizeFleetDb(await window.CompliQApi.request(`/data/${DB_KEY}?org_id=${encodeURIComponent(org.id)}`));
     } catch (err) {
-      if (err?.status === 401) { redirectToLogin(); return null; }
+      if (err?.status === 401) { signedOut = true; return null; }
       console.warn('Fleet data unavailable for', org.name, err?.message || err);
     }
     sub = sub || emptyFleetDb();
     try { await window.CompliQInspections?.mergeIntoFleet(sub, { orgId: org.id, orgName: org.name }); }
     catch (err) { console.warn('Inspection turbines unavailable for', org.name, err?.message || err); }
+    return sub;
+  };
+  // Up to 4 organizations load at the same time; the results are combined below in the organization list's order.
+  let next = 0;
+  const worker = async () => {
+    while (!signedOut && next < orgs.length) {
+      const i = next++;
+      subs[i] = await loadOne(orgs[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, orgs.length) }, worker));
+  if (signedOut) { redirectToLogin(); return null; }
+  for (let i = 0; i < orgs.length; i++) {
+    const org = orgs[i];
+    const sub = subs[i];
     const idMap = new Map();
     sub.turbines.forEach(t => {
       const id = nextId++;
@@ -561,6 +580,17 @@ function orgInspectionData(raw, labels) {
   rows.sort(compareFindings);
   return { inspection: raw?.inspection || {}, rows, boxesByKey, pointIdByKey };
 }
+
+// A review saved on the Inspections tab (inspections-view.js): forget the cached findings of that inspection, so the
+// Asset and Report screens load the reviewed state the next time they show that turbine.
+window.addEventListener('compliq:review-saved', (e) => {
+  const inspectionId = e.detail?.inspectionId;
+  for (const [key, data] of ORG_INSP.byTurbine) {
+    if (inspectionId && String(data?.inspection?.id) !== String(inspectionId)) continue;
+    ORG_INSP.byTurbine.delete(key);
+    if (ORG_INSP.activeId === key) ORG_INSP.activeId = undefined;
+  }
+});
 
 function orgTurbineById(id) {
   const list = STATE.db?.turbines || [];
@@ -1979,8 +2009,30 @@ function anomalyLabel(row) {
   return code ? `${row.blade}-${row.surface}-${point}-${code}` : `${row.blade}-${row.surface}-${point}`;
 }
 
+/**
+ * Which turbine and inspection a saved anomaly belongs to: the turbine whose findings are on screen (for other orgs
+ * the one loaded into BLADE_FINDINGS), by its database id when it has one (stable across loads), and its latest
+ * inspection.
+ */
+function anomalyOwner() {
+  const t = !isPlatformOrg() && ORG_INSP.activeId != null ? orgTurbineById(ORG_INSP.activeId) : selectedTurbine();
+  return { turbine: t?.dbId ? `db:${t.dbId}` : `fleet:${t?.id ?? ''}`, inspection: t?.latestInspectionId || null };
+}
+
+/**
+ * Saved anomalies that match none of the current findings (hand-drawn ones, or findings of another turbine) are
+ * listed only on the turbine and inspection they were saved on. Older entries carry no turbine: REUDE's still show
+ * (only its demo turbine has an asset view); other organizations' stay in storage but are not shown on any turbine,
+ * because the turbine they were made on cannot be told.
+ */
+function anomalyBelongs(over, owner) {
+  if (over?.turbine == null) return isPlatformOrg();
+  return over.turbine === owner.turbine && (over.inspection || null) === owner.inspection;
+}
+
 function overviewAnomalyRows() {
   const saved = pruneEmptyAnomalyDrafts(STATE.overviewAnomalyId);
+  const owner = anomalyOwner();
   const byId = new Map();
   ['A', 'B', 'C'].forEach(blade => {
     findingsForBlade(blade).forEach(row => {
@@ -2000,6 +2052,7 @@ function overviewAnomalyRows() {
   });
   Object.entries(saved).forEach(([id, over]) => {
     if (byId.has(id)) return;
+    if (!anomalyBelongs(over, owner)) return;
     if (String(id).startsWith('custom-') && !over.box && id !== STATE.overviewAnomalyId) return;
     const cat = Number(over.severity) || 2;
     byId.set(id, {
@@ -3276,7 +3329,10 @@ function saveOverviewAnomaly(turbine) {
   const anomalyId = (document.getElementById('overview-anomaly-id')?.value || '').trim() || anomalyLabel(row);
   const box = overviewDraftBox() || prev.box || null;
   const label = overviewBoxLabel();
+  const owner = anomalyOwner();
   map[row.id] = {
+    turbine: prev.turbine ?? owner.turbine,
+    inspection: prev.turbine != null ? (prev.inspection || null) : owner.inspection,
     anomalyId,
     type,
     label,
@@ -3304,7 +3360,10 @@ function createOverviewAnomaly(turbine) {
   const current = ensureOverviewAnomaly();
   const id = `custom-${Date.now()}`;
   const map = anomalyBoxes();
+  const owner = anomalyOwner();
   map[id] = {
+    turbine: owner.turbine,
+    inspection: owner.inspection,
     anomalyId: 'New anomaly',
     type: '',
     blade: current?.blade || 'A',

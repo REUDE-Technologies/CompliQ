@@ -363,6 +363,8 @@
     } catch (e) { toast(`Not saved: ${e.message}`, 'error'); return; }
     const d = data?.detections.find((x) => x.id === id);
     if (d) Object.assign(d, { class: res.detection.class, severity: res.detection.severity, review_status: res.detection.review_status });
+    // The dashboard's Asset and Report screens keep each turbine's findings in memory: let them drop this inspection's.
+    window.dispatchEvent(new CustomEvent('compliq:review-saved', { detail: { inspectionId: data?.inspection?.id } }));
     toast(`Finding ${res.detection.review_status}`, 'success');
     if (S.data !== data || !d) return;   // another inspection is open now: it was saved, nothing to redraw
     try {
@@ -442,6 +444,24 @@
     return api(route);
   }
 
+  /**
+   * Fleet id of a Studio turbine that is not in the saved fleet yet. The dashboard's ids are numbers, D1 turbine ids
+   * are text, so the number is derived from the D1 id (FNV-1a) and is the same on every load, whatever else is in the
+   * fleet or in which order the turbines arrive; shared links (#report?t=...) keep opening the same turbine.
+   * Ids start at 1,000,000, far above hand-made ids (1, 2, 3, ...); a taken id moves to the next free one.
+   * Turbines already in the saved fleet keep the id they were saved with.
+   */
+  const STUDIO_ID_BASE = 1000000;
+  function studioFleetId(dbId, turbines) {
+    const s = String(dbId);
+    let h = 0x811c9dc5;
+    for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+    const taken = new Set(turbines.map((x) => Number(x.id)));
+    let id = STUDIO_ID_BASE + (h % 1000000000);
+    while (taken.has(id)) id++;
+    return id;
+  }
+
   async function mergeIntoFleet(db, scope = null) {
     if (!db || !Array.isArray(db.turbines) || !window.CompliQApi?.hasSession()) return 0;
     let turbines = [];
@@ -493,7 +513,7 @@
         });
         continue;
       }
-      const id = db.turbines.reduce((m, x) => Math.max(m, Number(x.id) || 0), 0) + 1;
+      const id = studioFleetId(t.id || t.code, db.turbines);
       db.turbines.push({
         id, assetId: t.code, name: t.name || t.code, site: t.site || '—', state: t.state || '',
         gps: { lat: Number(t.latitude) || 0, lng: Number(t.longitude) || 0 },

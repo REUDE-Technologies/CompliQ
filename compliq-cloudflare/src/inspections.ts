@@ -283,20 +283,35 @@ inspections.patch("/detections/:id", async (c) => {
   const d = await c.env.DB.prepare(
     `SELECT d.* FROM detections d JOIN inspections i ON i.id = d.inspection_id
       WHERE d.id = ? AND i.status = 'published' AND (? = 1 OR i.org_id = ?)`).bind(c.req.param("id"), isGlobalAdmin(u) ? 1 : 0, u.org_id)
-    .first<{ id: string; point_id: number; class: string; severity: number | null; review_status: string }>();
+    .first<{ id: string; point_id: number; inspection_id: string; class: string; severity: number | null;
+            severity_suggested: number | null; review_status: string }>();
   if (!d) return c.json({ error: "Not found" }, 404);
   const range = await c.env.DB.prepare("SELECT cat_min, cat_max FROM defect_classes WHERE code = ?")
     .bind(b.class ?? d.class).first<{ cat_min: number; cat_max: number }>();
   if (!range) return c.json({ error: "Unknown class" }, 400);
   if (b.severity != null && (b.severity < range.cat_min || b.severity > range.cat_max))
     return c.json({ error: `CAT must be ${range.cat_min}-${range.cat_max} for this class` }, 400);
-  const after = { class: b.class ?? d.class, severity: b.severity ?? d.severity, review_status: b.review_status ?? "confirmed" };
+  // A new class without a CAT: a CAT (the reviewer's, else the model's) outside the new class's range is clamped
+  // into it. A CAT that already fits is kept as it is.
+  let severity = b.severity ?? d.severity;
+  const current = d.severity ?? d.severity_suggested;
+  if (b.class != null && b.severity == null && current != null && (current < range.cat_min || current > range.cat_max))
+    severity = Math.min(range.cat_max, Math.max(range.cat_min, current));
+  const after = { class: b.class ?? d.class, severity, review_status: b.review_status ?? "confirmed" };
+  // Rejecting or un-rejecting changes how many findings the point and the inspection have: recount both in the same
+  // batch (non-rejected findings, as the Studio wrote them at publish). Other reviews leave the counts alone.
+  const recount = (d.review_status === "rejected") !== (after.review_status === "rejected");
   await c.env.DB.batch([
     c.env.DB.prepare("UPDATE detections SET class = ?, severity = ?, review_status = ?, updated_by = ?, updated_at = ? WHERE id = ?")
       .bind(after.class, after.severity, after.review_status, u.id, now(), d.id),
     c.env.DB.prepare(
       `UPDATE inspection_points SET max_severity = (SELECT MAX(COALESCE(severity, severity_suggested)) FROM detections
-         WHERE point_id = inspection_points.id AND review_status != 'rejected') WHERE id = ?`).bind(d.point_id),
+         WHERE point_id = inspection_points.id AND review_status != 'rejected')${recount ? `,
+         detection_count = (SELECT COUNT(*) FROM detections WHERE point_id = inspection_points.id AND review_status != 'rejected')` : ""}
+       WHERE id = ?`).bind(d.point_id),
+    ...(recount ? [c.env.DB.prepare(
+      `UPDATE inspections SET detection_count = (SELECT COUNT(*) FROM detections WHERE inspection_id = ?1 AND review_status != 'rejected')
+        WHERE id = ?1`).bind(d.inspection_id)] : []),
     c.env.DB.prepare("INSERT INTO reviews (detection_id, user_id, action, before_json, after_json, note) VALUES (?, ?, ?, ?, ?, ?)")
       .bind(d.id, u.id, after.review_status === "rejected" ? "reject" : b.class ? "correct" : b.severity ? "set_severity" : "confirm",
         JSON.stringify({ class: d.class, severity: d.severity, review_status: d.review_status }), JSON.stringify(after), b.note ?? null),
