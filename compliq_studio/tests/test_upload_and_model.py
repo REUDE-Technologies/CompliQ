@@ -244,3 +244,49 @@ def test_real_ultralytics_path(cfg, tmp_path, tiled):
     assert p1["status"] == "inspected" and p1["image_width"] == 900 and p1["mm_per_px"]
     assert p1["detections"] and all(d["length_mm"] is not None for d in p1["detections"])
     assert all(d["class"] != "rust" for d in p1["detections"])
+
+
+def test_fleet_file_is_downloaded_again_only_when_it_changed(fake_cloud):
+    cs, app, db = fake_cloud
+    cloud = Cloud(cs)
+    key = "org/org-acme/data/reude_fleet_db.json"
+
+    def save(turbines):
+        cloud.r2.s3.put_object(Bucket="compliq-files", Key=key,
+                               Body=json.dumps({"turbines": turbines, "defects": []}).encode())
+
+    save([{"id": 3, "assetId": "WTG-009", "name": "WTG-009 Bhuj", "rotorDia": 120, "blades": ["1", "2", "3"]}])
+    con = sqlite3.connect(db)
+    con.execute("INSERT INTO fleet_data (org_id, key, r2_key, bytes) VALUES ('org-acme', 'reude_fleet_db', ?, 1)",
+                (key,))
+    con.commit()
+    con.close()
+    first = cloud.turbines("org-acme")
+    assert [t["code"] for t in first] == ["WTG-009"] and app.state.r2_not_modified == 0
+    assert cloud.turbines("org-acme") == first and app.state.r2_not_modified == 1      # not downloaded again
+    save([{"id": 3, "assetId": "WTG-009", "name": "WTG-009 Bhuj", "rotorDia": 120, "blades": ["1", "2", "3"]},
+          {"id": 4, "assetId": "WTG-010", "name": "WTG-010", "rotorDia": 100, "blades": ["4", "5", "6"]}])
+    assert [t["code"] for t in cloud.turbines("org-acme")] == ["WTG-009", "WTG-010"]   # changed: read again
+    assert app.state.r2_not_modified == 1
+
+
+def test_app_keeps_one_cloud_client_until_the_settings_change(cfg, fake_cloud, monkeypatch):
+    from compliq_studio.app import server
+
+    cs, _, _ = fake_cloud
+    cfg.settings["cloudflare"] = {**cs.__dict__}
+    monkeypatch.setattr(server, "load_config", lambda root=None: cfg)
+    made = []
+    real_init = Cloud.__init__
+
+    def counting_init(self, s):
+        made.append(s)
+        real_init(self, s)
+
+    monkeypatch.setattr(Cloud, "__init__", counting_init)
+    c = TestClient(server.create_app(), base_url="http://localhost")
+    for _ in range(3):
+        assert c.get("/api/cloud/turbines", params={"org_id": "org-acme"}).status_code == 200
+    assert len(made) == 1
+    cfg.settings["cloudflare"] = {**cs.__dict__, "timeout_s": 30}
+    assert c.get("/api/cloud/orgs").status_code == 200 and len(made) == 2 and made[-1].timeout_s == 30

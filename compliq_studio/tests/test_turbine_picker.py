@@ -75,8 +75,13 @@ def test_turbine_cards_show_the_current_inspection_and_drafts(fleet):
     cs, app, db, cloud, res = fleet
     cards = {t["code"]: t for t in cloud.turbines("org-acme")}
     w1 = cards["WTG-001"]
-    assert w1["current_id"] == "I-REDO"                      # newest publish wins, as on the dashboard
-    assert w1["current_date"].startswith("2026-11-04") and w1["current_photos"] == 240
+    assert w1["current_id"] == "I-OLD"                       # the latest inspection date wins, as on the dashboard
+    assert w1["current_date"].startswith("2026-11-10") and w1["current_photos"] == 240
+    assert w1["current_cats"] == {"2": 1, "1": 2}
+    assert w1["current_findings"] == 3 and w1["current_not_analysed"] == 0
+    sql(db, "UPDATE inspections SET inspection_date = '2026-11-11T10:00:00+05:30' WHERE id = 'I-REDO'")
+    w1 = {t["code"]: t for t in cloud.turbines("org-acme")}["WTG-001"]
+    assert w1["current_id"] == "I-REDO"
     assert w1["current_cats"] == {"3": 1, "2": 1, "1": 2}    # rejected findings never count
     assert w1["current_findings"] == 4 and w1["current_not_analysed"] == 2
     assert w1["inspections"] == 2 and w1["blade_serials"] == ["5297", "5310", "5288"]
@@ -91,7 +96,7 @@ def test_turbine_history_newest_upload_first(fleet):
     h = cloud.turbine_history("org-acme", "WTG-001")
     assert [r["id"] for r in h] == [res["inspection_id"], "I-REDO", "I-OLD"]
     assert [r["status"] for r in h] == ["uploading", "published", "published"]
-    assert [r["current"] for r in h] == [False, True, False]
+    assert [r["current"] for r in h] == [False, False, True]      # I-OLD has the latest inspection date
     assert h[0]["uploaded_by"] == "Ravi" and h[1]["findings"] == 4 and h[1]["not_analysed"] == 2
     assert h[1]["cats"] == {"3": 1, "2": 1, "1": 2} and h[2]["approved_by"] == "SK"
     assert cloud.turbine_history("org-acme", "WTG-002") == []
@@ -208,3 +213,40 @@ def test_discard_a_draft_started_on_another_laptop(cfg, fleet, monkeypatch, tmp_
     assert cloud.r2.list_keys(f"org/org-acme/insp/{iid}/") == []
     events = [json.loads(d) for (d,) in sql(db, "SELECT detail_json FROM activity_events WHERE type = 'inspection_deleted'")]
     assert events and events[-1]["inspection_id"] == iid and events[-1]["by"] == "SK"
+
+
+def test_trend_labels_and_their_recompute_after_a_delete(fake_cloud):
+    """new / stable / worsening against the previous published inspection by date, an unknown length is stable,
+    and deleting an inspection relabels the later ones."""
+    cs, app, db = fake_cloud
+    cloud = Cloud(cs)
+    tid = cloud.ensure_turbine("org-acme", TURBINE, "SK")
+
+    def insp(iid, date, findings):
+        """findings: (position code, class, length_mm)"""
+        sql(db, """INSERT INTO inspections (id, org_id, turbine_id, inspection_date, status, package_status,
+                   schema_version, model_name, model_version, expected_points, image_count, detection_count, published_at)
+                   VALUES (?, 'org-acme', ?, ?, 'published', 'complete', '1.1', 'm', '1', 240, 2, ?, ?)""",
+            iid, tid, date, len(findings), date)
+        for n, code in enumerate(("B1-SS-01", "B1-SS-02"), start=1):
+            sql(db, """INSERT INTO inspection_points (inspection_id, position_code, component, blade, side, point, zone,
+                       status, image_key) VALUES (?, ?, 'blade', 1, 'SS', ?, 'root', 'inspected', 'k')""", iid, code, n)
+        for i, (code, cls, length) in enumerate(findings):
+            pid = sql(db, "SELECT id FROM inspection_points WHERE inspection_id = ? AND position_code = ?", iid, code)[0][0]
+            sql(db, """INSERT INTO detections (id, point_id, inspection_id, class, x_min, y_min, x_max, y_max, length_mm)
+                       VALUES (?, ?, ?, ?, 0.1, 0.1, 0.2, 0.2, ?)""", f"{iid}-{i}", pid, iid, cls, length)
+
+    def trends(iid):
+        return [t for (t,) in sql(db, "SELECT trend FROM detections WHERE inspection_id = ? ORDER BY id", iid)]
+
+    insp("A", "2026-01-10", [("B1-SS-01", "crack", 100), ("B1-SS-02", "crack", None)])
+    insp("C", "2026-03-10", [("B1-SS-01", "crack", 150)])
+    insp("B", "2026-02-10", [("B1-SS-01", "crack", 105), ("B1-SS-01", "crack", 200), ("B1-SS-01", "crack", None),
+                             ("B1-SS-01", "leading_edge_erosion", 10), ("B1-SS-02", "crack", 50)])
+    assert cloud.recompute_trends(tid) == 3
+    assert trends("A") == ["new", "new"]
+    assert trends("B") == ["stable", "worsening", "stable", "new", "stable"]   # vs A; A's length at B1-SS-02 unknown
+    assert trends("C") == ["stable"]                                            # vs B's longest crack there (200)
+    cloud.delete("B", "SK")
+    assert trends("C") == ["worsening"]                                         # now vs A (100)
+    assert trends("A") == ["new", "new"]
