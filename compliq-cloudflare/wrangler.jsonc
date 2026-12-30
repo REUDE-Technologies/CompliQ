@@ -24,23 +24,12 @@
 			"database_name": "compliq-db",
 			"database_id": "ebb96a77-f490-43f6-8573-ca71124aeee0",
 			"migrations_dir": "migrations"
-		},
-		{
-			"binding": "CompliQ",
-			"database_name": "compliq-db",
-			"database_id": "ebb96a77-f490-43f6-8573-ca71124aeee0",
-			"remote": true
 		}
 	],
 	"r2_buckets": [
 		{
 			"binding": "FILES",
 			"bucket_name": "compliq-files"
-		},
-		{
-			"bucket_name": "compliq-files",
-			"binding": "compliq_files",
-			"remote": true
 		}
 	],
 	"vars": {

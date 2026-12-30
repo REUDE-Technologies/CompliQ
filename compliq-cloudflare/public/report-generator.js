@@ -32,6 +32,11 @@ const RG = {
     'https://cdn.jsdelivr.net/npm/@pdf-lib/fontkit@1.1.1/dist/fontkit.umd.min.js',
     'https://unpkg.com/@pdf-lib/fontkit@1.1.1/dist/fontkit.umd.min.js'
   ],
+  // Subresource integrity: both mirrors of each library serve the same file, so one hash covers them.
+  SRI: {
+    PDFLib: 'sha384-weMABwrltA6jWR8DDe9Jp5blk+tZQh7ugpCsF3JwSA53WZM9/14PjS5LAJNHNjAI',
+    fontkit: 'sha384-2p6U+1mmqF10USehFeRiyG2ESG9FwIqN+jxULn5w9jjQIihSn9Pt13dVCn/Hawjn'
+  },
   // One typeface for the whole report (SIL Open Font License, fonts/OFL.txt).
   FONT_URLS: { normal: 'fonts/Roboto-Regular.ttf', bold: 'fonts/Roboto-Bold.ttf' },
   SIZE: 10,    // every text: paragraphs, tables, captions, header and footer, cover fields
@@ -131,6 +136,7 @@ function rgLoadScript(urls, globalName = 'PDFLib') {
   return urls.reduce((chain, url) => chain.catch(() => new Promise((resolve, reject) => {
     const s = document.createElement('script');
     s.src = url;
+    if (RG.SRI[globalName]) { s.integrity = RG.SRI[globalName]; s.crossOrigin = 'anonymous'; }
     s.async = true;
     s.onload = () => (window[globalName] ? resolve(window[globalName]) : reject(new Error(globalName + ' missing')));
     s.onerror = () => { s.remove(); reject(new Error('load failed: ' + url)); };

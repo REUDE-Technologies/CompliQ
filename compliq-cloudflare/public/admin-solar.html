@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet">
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.2/dist/chart.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.2/dist/chart.umd.min.js" integrity="sha384-e6cc9LaIG7xZ3XD5B+jtr1NhTWPQGQdRCh6xiZ+ZFUtWCpg4ycv3Sh+SkZoopvUY" crossorigin="anonymous"></script>
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
     :root {
@@ -507,6 +507,13 @@
 ══════════════════════════════════════════════════ */
 const USERS_KEY   = 'compliq_users';
 const SESSION_KEY = 'compliq_session';
+
+// Values from the server or this browser are text, never markup: escape them before they join an HTML string.
+function adminEsc(v) {
+  return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+// A value passed as a JavaScript string argument inside an onclick="..." attribute.
+function adminJs(v) { return adminEsc(JSON.stringify(String(v ?? ''))); }
 const UPLOADS_KEY = 'compliq_uploads';
 const REPORTS_KEY = 'compliq_reports';
 const SOLAR_ADMIN_EMAIL = 'solar-admin@reude.tech';
@@ -673,7 +680,7 @@ function renderOverview() {
       const editors = members.filter(u=>/(editor|engineer|manager|operator)/i.test(u.role)).length;
       const viewers = members.filter(u=>/(viewer|analyst)/i.test(u.role)).length;
       tbody.innerHTML += `<tr>
-        <td><strong>${org}</strong></td>
+        <td><strong>${adminEsc(org)}</strong></td>
         <td>${members.length}</td>
         <td><span class="badge badge-active">${active}</span></td>
         <td>${admins}</td><td>${editors}</td><td>${viewers}</td>
@@ -692,10 +699,10 @@ function renderOverview() {
   } else {
     recent.forEach(u => {
       rsbody.innerHTML += `<tr>
-        <td>${u.firstName} ${u.lastName}</td>
-        <td>${u.email}</td>
-        <td>${u.org || '—'}</td>
-        <td><span class="badge badge-role">${u.role || '—'}</span></td>
+        <td>${adminEsc(u.firstName)} ${adminEsc(u.lastName)}</td>
+        <td>${adminEsc(u.email)}</td>
+        <td>${adminEsc(u.org || '—')}</td>
+        <td><span class="badge badge-role">${adminEsc(u.role || '—')}</span></td>
         <td>${fmtDateTime(u.createdAt)}</td>
       </tr>`;
     });
@@ -721,12 +728,12 @@ function renderAccess() {
   } else {
     realUploads.sort((a,b) => new Date(b.timestamp) - new Date(a.timestamp)).slice(0, 50).forEach((upload) => {
       tbody.innerHTML += `<tr>
-        <td><strong>${upload.id}</strong></td>
-        <td>${upload.uploadedByName}<br/><small style="color:#94b3b6;">${upload.uploadedBy}</small></td>
-        <td>${upload.fileType}</td>
-        <td>${upload.records}</td>
+        <td><strong>${adminEsc(upload.id)}</strong></td>
+        <td>${adminEsc(upload.uploadedByName)}<br/><small style="color:#94b3b6;">${adminEsc(upload.uploadedBy)}</small></td>
+        <td>${adminEsc(upload.fileType)}</td>
+        <td>${adminEsc(upload.records)}</td>
         <td>${fmtDateTime(upload.timestamp)}</td>
-        <td><span class="badge badge-active">${upload.status}</span></td>
+        <td><span class="badge badge-active">${adminEsc(upload.status)}</span></td>
       </tr>`;
     });
   }
@@ -749,8 +756,8 @@ function renderAnalytics() {
   pUserBody.innerHTML = users.length === 0
     ? '<tr><td colspan="5"><div class="empty-state">No users found.</div></td></tr>'
     : users.map(u=>`<tr>
-        <td>${u.firstName} ${u.lastName}</td>
-        <td>${u.org||'—'}</td>
+        <td>${adminEsc(u.firstName)} ${adminEsc(u.lastName)}</td>
+        <td>${adminEsc(u.org || '—')}</td>
         <td>${fmtDate(u.lastLogin || u.createdAt)}</td>
         <td>${Math.floor(Math.random()*15)}</td>
         <td>${Math.floor(Math.random()*8)}</td>
@@ -765,7 +772,7 @@ function populateUsersOrgFilter() {
   const users = getUsers().filter(u=>u.sector==='solar' && u.email!==SOLAR_ADMIN_EMAIL);
   const cur = sel.value;
   sel.innerHTML = '<option value="">All Organizations</option>';
-  distinctOrgs(users).forEach(o=>sel.innerHTML+=`<option value="${o}" ${o===cur?'selected':''}>${o}</option>`);
+  distinctOrgs(users).forEach(o=>sel.innerHTML+=`<option value="${adminEsc(o)}" ${o===cur?'selected':''}>${adminEsc(o)}</option>`);
 }
 
 function renderUsers() {
@@ -784,18 +791,18 @@ function renderUsers() {
     const statusBadge = u.status==='active'?'badge-active':u.status==='rejected'?'badge-rejected':'badge-pending';
     const statusLabel = u.status||'pending';
     return `<tr>
-      <td><div class="avatar">${initials(u)}</div></td>
-      <td><strong>${u.firstName} ${u.lastName}</strong></td>
-      <td>${u.email}</td>
-      <td>${u.org||'—'}</td>
-      <td><span class="badge badge-role">${u.role||'—'}</span></td>
-      <td><span class="badge ${statusBadge}">${statusLabel}</span></td>
+      <td><div class="avatar">${adminEsc(initials(u))}</div></td>
+      <td><strong>${adminEsc(u.firstName)} ${adminEsc(u.lastName)}</strong></td>
+      <td>${adminEsc(u.email)}</td>
+      <td>${adminEsc(u.org || '—')}</td>
+      <td><span class="badge badge-role">${adminEsc(u.role || '—')}</span></td>
+      <td><span class="badge ${statusBadge}">${adminEsc(statusLabel)}</span></td>
       <td>${fmtDate(u.createdAt)}</td>
       <td style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-        <select class="role-select" onchange="updateRole('${u.email}', this.value)">
+        <select class="role-select" onchange="updateRole(${adminJs(u.email)}, this.value)">
           ${['Fleet Operator','Maintenance Engineer','Data Analyst','Site Manager','Administrator','Editor','Viewer'].map(r=>`<option ${u.role===r?'selected':''}>${r}</option>`).join('')}
         </select>
-        <button class="btn btn-danger" onclick="removeUser('${u.email}')">✕</button>
+        <button class="btn btn-danger" onclick="removeUser(${adminJs(u.email)})">✕</button>
       </td>
     </tr>`;
   }).join('');
@@ -853,18 +860,18 @@ function renderOrgs() {
   container.innerHTML = Object.entries(orgGroups).sort((a,b)=>b[1].length-a[1].length).map(([org,members],idx)=>`
     <div class="org-accordion">
       <div class="org-acc-header" onclick="toggleAcc('acc-${idx}')">
-        <h4>🏢 ${org}</h4>
+        <h4>🏢 ${adminEsc(org)}</h4>
         <span>${members.length} member${members.length!==1?'s':''} ▾</span>
       </div>
       <div class="org-acc-body" id="acc-${idx}">
         ${members.length===0?'<p style="color:#94b3b6;font-size:0.84rem;">No members in this organization yet.</p>':
           `<table><thead><tr><th></th><th>Name</th><th>Email</th><th>Role</th><th>Status</th></tr></thead><tbody>
           ${members.map(u=>`<tr>
-            <td><div class="avatar" style="width:28px;height:28px;font-size:0.7rem;">${initials(u)}</div></td>
-            <td>${u.firstName} ${u.lastName}</td>
-            <td>${u.email}</td>
-            <td><span class="badge badge-role">${u.role||'—'}</span></td>
-            <td><span class="badge ${u.status==='active'?'badge-active':u.status==='rejected'?'badge-rejected':'badge-pending'}">${u.status||'pending'}</span></td>
+            <td><div class="avatar" style="width:28px;height:28px;font-size:0.7rem;">${adminEsc(initials(u))}</div></td>
+            <td>${adminEsc(u.firstName)} ${adminEsc(u.lastName)}</td>
+            <td>${adminEsc(u.email)}</td>
+            <td><span class="badge badge-role">${adminEsc(u.role || '—')}</span></td>
+            <td><span class="badge ${u.status==='active'?'badge-active':u.status==='rejected'?'badge-rejected':'badge-pending'}">${adminEsc(u.status || 'pending')}</span></td>
           </tr>`).join('')}
           </tbody></table>`}
       </div>
@@ -892,15 +899,15 @@ function renderApprovals() {
   list.innerHTML = pending.map(u=>`
     <div class="approval-card" id="acard-${btoa(u.email).replace(/=/g,'')}">
       <div class="approval-info">
-        <div class="avatar" style="width:44px;height:44px;font-size:1rem;">${initials(u)}</div>
+        <div class="avatar" style="width:44px;height:44px;font-size:1rem;">${adminEsc(initials(u))}</div>
         <div class="approval-meta">
-          <h4>${u.firstName} ${u.lastName}</h4>
-          <p>${u.email} &nbsp;•&nbsp; ${u.org||'—'} &nbsp;•&nbsp; <span class="badge badge-role">${u.role||'—'}</span> &nbsp;•&nbsp; Registered: ${fmtDate(u.createdAt)}</p>
+          <h4>${adminEsc(u.firstName)} ${adminEsc(u.lastName)}</h4>
+          <p>${adminEsc(u.email)} &nbsp;•&nbsp; ${adminEsc(u.org || '—')} &nbsp;•&nbsp; <span class="badge badge-role">${adminEsc(u.role || '—')}</span> &nbsp;•&nbsp; Registered: ${fmtDate(u.createdAt)}</p>
         </div>
       </div>
       <div class="approval-actions">
-        <button class="btn-approve" onclick="approveUser('${u.email}')">✅ Approve</button>
-        <button class="btn-reject" onclick="rejectUser('${u.email}')">✖ Reject</button>
+        <button class="btn-approve" onclick="approveUser(${adminJs(u.email)})">✅ Approve</button>
+        <button class="btn-reject" onclick="rejectUser(${adminJs(u.email)})">✖ Reject</button>
       </div>
     </div>`).join('');
 }

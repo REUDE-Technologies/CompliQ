@@ -87,8 +87,9 @@ export function textProblem(label: string, value: string, kind: "short" | "long"
   return null;
 }
 
-// Fields of the dashboard JSON store that the pages put inside HTML attributes (onclick='...', class="...", fill="...").
-const ATTRIBUTE_KEYS = /^(id|.*Id|color|colour|severity|status|priority|type|cls|class|anomClass|stroke|fill)$/;
+// Fields of the dashboard JSON store that the pages put inside HTML attributes (onclick='...', class="...", fill="...",
+// style="width:<health>%"). Only text values are checked: a numeric health is always fine.
+const ATTRIBUTE_KEYS = /^(id|.*Id|color|colour|severity|status|priority|type|cls|class|anomClass|stroke|fill|health)$/;
 const SAFE_ATTRIBUTE = /^[\p{L}\p{N} _.:#%,+&()\/-]*$/u;
 const IMAGE_DATA_URL = /^data:image\/(png|jpe?g|webp|gif|bmp);base64,[A-Za-z0-9+/=\s]*$/;
 
@@ -211,13 +212,32 @@ export const requireSolarAdmin: MiddlewareHandler<Env> = async (c, next) => {
 
 // ---------- sign-in / sign-up rate limits (stored in D1, no paid add-on needed) ----------
 const WINDOW_MIN = 15;
-export async function tooManyFailures(db: D1Database, kind: "login" | "register", email: string, ip: string) {
+/**
+ * Records this attempt first and counts it together with the earlier ones in the same batch (one transaction), so
+ * parallel requests can't all pass a check made before any of them was recorded. Over the limit, the attempt's row is
+ * removed again (a refused attempt doesn't count, as before) and the request fails with 429. Otherwise the row stays and
+ * is the failure record; call forgetAttempt once the attempt turns out not to be a failure.
+ * Limits: sign-in 8 failures per email from one IP (so nobody elsewhere can lock a user out) and 40 per IP in
+ * 15 minutes; sign-up 10 attempts per IP in an hour.
+ */
+export async function startAttempt(db: D1Database, kind: "login" | "register", email: string, ip: string): Promise<number> {
   const since = new Date(Date.now() - (kind === "login" ? WINDOW_MIN : 60) * 60_000).toISOString();
-  const r = await db.prepare(
-    `SELECT (SELECT COUNT(*) FROM auth_failures WHERE kind = ?1 AND email = ?2 AND created_at > ?4) AS by_email,
-            (SELECT COUNT(*) FROM auth_failures WHERE kind = ?1 AND ip = ?3 AND created_at > ?4) AS by_ip`)
-    .bind(kind, email, ip, since).first<{ by_email: number; by_ip: number }>();
-  return kind === "login" ? r!.by_email >= 8 || r!.by_ip >= 40 : r!.by_ip >= 10;
+  const [ins, counts] = await db.batch([
+    db.prepare("INSERT INTO auth_failures (kind, email, ip) VALUES (?, ?, ?) RETURNING id").bind(kind, email, ip),
+    db.prepare(
+      `SELECT (SELECT COUNT(*) FROM auth_failures WHERE kind = ?1 AND email = ?2 AND ip = ?3 AND created_at > ?4) AS by_email,
+              (SELECT COUNT(*) FROM auth_failures WHERE kind = ?1 AND ip = ?3 AND created_at > ?4) AS by_ip`)
+      .bind(kind, email, ip, since),
+  ]);
+  const id = (ins.results[0] as { id: number }).id;
+  const r = counts.results[0] as { by_email: number; by_ip: number };
+  // The counts include this attempt, so "more than N" means N earlier ones, the same limits as before.
+  const blocked = kind === "login" ? r.by_email > 8 || r.by_ip > 40 : r.by_ip > 10;
+  if (blocked) {
+    await forgetAttempt(db, id);
+    fail(429, kind === "login" ? "Too many sign-in attempts. Try again in 15 minutes." : "Too many sign-up attempts. Try again in an hour.");
+  }
+  return id;
 }
-export const recordFailure = (db: D1Database, kind: "login" | "register", email: string, ip: string) =>
-  db.prepare("INSERT INTO auth_failures (kind, email, ip) VALUES (?, ?, ?)").bind(kind, email, ip);
+export const forgetAttempt = (db: D1Database, id: number) =>
+  db.prepare("DELETE FROM auth_failures WHERE id = ?").bind(id).run();

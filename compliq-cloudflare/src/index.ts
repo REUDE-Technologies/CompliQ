@@ -39,22 +39,28 @@ app.all("/api/*", (c) => c.json({ error: "API route not found." }, 404));
 
 // Files that were public on Vercel but hold client data: now only for signed-in users.
 // They stay in public/; wrangler.jsonc sends these paths to the Worker first, so they cannot be fetched directly.
-const loginOnly = async (c: import("hono").Context<Env>) => {
+// REUDE's client report and its defect boxes are for the platform organization (and the global admin) only, as the
+// dashboard already shows them; the report cover template is used in every organization's PDF reports.
+const loginOnly = (platformOnly: boolean) => async (c: import("hono").Context<Env>) => {
   const { token } = sessionToken(c);                 // the cookie set at sign-in is sent automatically with links and fetch()
-  if (!token || !(await userFromToken(c.env.DB, token))) {
+  const found = token ? await userFromToken(c.env.DB, token) : null;
+  if (!found) {
     if ((c.req.header("accept") ?? "").includes("text/html")) return c.redirect("/auth.html", 302);
     return c.json({ error: "Please sign in to continue." }, 401);
   }
+  if (platformOnly && !found.u.is_platform && !isGlobalAdmin(found.u)) return c.json({ error: "Not found" }, 404);
   const res = await c.env.ASSETS.fetch(c.req.raw);
   const out = new Response(res.body, res);
   // The report cover template changes only with a deploy: the browser may keep it for an hour (no lookup per report).
   out.headers.set("cache-control", c.req.path === "/reports/cover-template.pdf" ? "private, max-age=3600" : "private, no-store");
   return out;
 };
-app.get("/reports/*", loginOnly);
-app.get("/station_boxes.json", loginOnly);
+app.get("/reports/cover-template.pdf", loginOnly(false));
+app.get("/reports/*", loginOnly(true));
+app.get("/station_boxes.json", loginOnly(true));
 
 // Protected dashboard media is served from the same bucket as inspection images.
+const MEDIA_PREFIXES = ["Kayathar_Gamesa_G97/"];
 const TYPES: Record<string, string> = { jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp",
   csv: "text/csv; charset=utf-8", json: "application/json", pdf: "application/pdf", mp4: "video/mp4" };
 app.get("/media/*", async (c) => {
@@ -65,6 +71,9 @@ app.get("/media/*", async (c) => {
   let key = "";
   try { key = decodeURIComponent(c.req.path.slice("/media/".length)); } catch { /* bad escape */ }
   if (!key || key.split("/").some((part) => part === ".." || part === "")) return c.json({ error: "Not found" }, 404);
+  // Only the shared demo media. The same bucket holds every organization's fleet store and inspection photos, which
+  // have their own routes with organization checks.
+  if (!MEDIA_PREFIXES.some((prefix) => key.startsWith(prefix))) return c.json({ error: "Not found" }, 404);
   const ext = key.split(".").pop()!.toLowerCase();
   return (await sendStoredFile(c, key, (obj) => obj.httpMetadata?.contentType || TYPES[ext] || "application/octet-stream"))
     ?? c.json({ error: "Not found" }, 404);

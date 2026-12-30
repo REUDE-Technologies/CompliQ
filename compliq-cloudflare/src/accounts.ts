@@ -3,8 +3,8 @@ import { Hono } from "hono";
 import { setCookie, deleteCookie } from "hono/cookie";
 import {
   type Env, type User, USER_SELECT, SELF_SERVICE_ROLES, publicUser, organizationKey, now, clientIp, fail, readJson,
-  str, checkOrigin, sessionToken, requireUser, isGlobalAdmin, isSolarAdmin, canWriteFleetData, tooManyFailures,
-  recordFailure, EMAIL, checkText, unsafeJson, type C,
+  str, checkOrigin, sessionToken, requireUser, isGlobalAdmin, isSolarAdmin, canWriteFleetData, startAttempt,
+  forgetAttempt, EMAIL, checkText, unsafeJson, type C,
 } from "./auth";
 import { hashPassword, verifyPassword, dummyVerify, randomToken, sha256, passwordProblem } from "./security";
 
@@ -42,8 +42,7 @@ accounts.post("/auth/register", async (c) => {
   const problem = passwordProblem(password, email);
   if (problem) fail(400, problem);
   const db = c.env.DB;
-  if (await tooManyFailures(db, "register", email, ip)) fail(429, "Too many sign-up attempts. Try again in an hour.");
-  await recordFailure(db, "register", email, ip).run();          // every sign-up attempt counts toward the hourly cap
+  await startAttempt(db, "register", email, ip);                // every sign-up attempt counts toward the hourly cap
 
   const orgKey = organizationKey(org);
   const sector = b.sector === "solar" ? "solar" : "wind";
@@ -111,7 +110,7 @@ accounts.post("/auth/login", async (c) => {
   if (!organization) {
     const wrong = "Invalid email or password.";
     if (!email || !password || password.length > 128) fail(401, wrong);
-    if (await tooManyFailures(db, "login", email, ip)) fail(429, "Too many sign-in attempts. Try again in 15 minutes.");
+    const attempt = await startAttempt(db, "login", email, ip);   // stays recorded as a failure unless a password opens
     // One email can be an account in several organizations and in wind and solar (UNIQUE email+org+sector), each
     // with its own password. Try the password on each; only accounts it opens are ever used or shown.
     const { results } = await db.prepare(`${USER_SELECT} WHERE u.email = ? ORDER BY u.global_admin DESC, o.name, u.sector LIMIT 10`)
@@ -124,11 +123,9 @@ accounts.post("/auth/login", async (c) => {
       if (check.ok) opened.push({ u, rehash: check.rehash });
     }
     if (!candidates.length) await dummyVerify(password);   // same work for an unknown email
-    if (!opened.length) {
-      await recordFailure(db, "login", email, ip).run();
-      fail(401, wrong);
-    }
+    if (!opened.length) fail(401, wrong);
     const active = opened.filter((x) => x.u.status === "active");
+    if (active.length !== 1) await forgetAttempt(db, attempt);     // the password was right (signIn clears it otherwise)
     if (!active.length) fail(403, statusProblem(opened[0].u));     // only after the password is proven
     if (active.length > 1) {
       // The same person with the same password in several places: let them pick (their own accounts only).
@@ -142,19 +139,19 @@ accounts.post("/auth/login", async (c) => {
   // ---- Older login page (organization + dashboard type picked from a list); kept so a cached copy still works. ----
   const wrong = "Invalid email, password, organization, or dashboard type.";
   if (!email || !password || password.length > 128) fail(401, wrong);
-  if (await tooManyFailures(db, "login", email, ip)) fail(429, "Too many sign-in attempts. Try again in 15 minutes.");
+  const attempt = await startAttempt(db, "login", email, ip);
 
   const u = organization === "__admin__"
     ? await db.prepare(`${USER_SELECT} WHERE u.email = ? AND u.global_admin = 1 AND o.is_platform = 1`).bind(email).first<User>()
     : await db.prepare(`${USER_SELECT} WHERE u.email = ? AND o.org_key = ? AND u.sector = ?`)
         .bind(email, organizationKey(organization), sector).first<User>();
   const check = u ? await verifyPassword(password, u.password_hash) : await dummyVerify(password);
-  if (!u || !check.ok) {
-    await recordFailure(db, "login", email, ip).run();
-    fail(401, wrong);
-  }
+  if (!u || !check.ok) fail(401, wrong);
   const user = u!;
-  if (user.status !== "active") fail(403, statusProblem(user));
+  if (user.status !== "active") {
+    await forgetAttempt(db, attempt);                             // the password was right
+    fail(403, statusProblem(user));
+  }
   return signIn(c, user, password, check.rehash);
 });
 

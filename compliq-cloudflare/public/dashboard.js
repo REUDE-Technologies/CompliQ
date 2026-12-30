@@ -1272,9 +1272,9 @@ function renderFleetGrid() {
           <div class="t-blade-el"></div>
         </div>
       </div>
-      <div class="t-name">${t.assetId}</div>
-      <div class="t-health" title="${escHtml(healthBasisLines(t).join('\n'))}">${healthText(t)}</div>
-      <div class="t-loc">${t.site}</div>
+      <div class="t-name">${escHtml(String(t.assetId))}</div>
+      <div class="t-health" title="${escHtml(healthBasisLines(t).join('\n'))}">${escHtml(healthText(t))}</div>
+      <div class="t-loc">${escHtml(String(t.site))}</div>
       ${canOpen ? '<button type="button" class="fleet-open-asset">Open asset</button>' : ''}
     `;
     card.addEventListener('click', () => selectFleetTurbine(t));
@@ -1453,11 +1453,11 @@ function showFleetTurbinePop(card, t) {
       <span>${escHtml([t.manufacturer, t.model].filter(Boolean).join(' '))}</span>
     </div>
     <div class="fleet-pop-health">
-      <span>${healthText(t)}</span>
+      <span>${escHtml(healthText(t))}</span>
       <div class="hbar-bg"><div class="hbar-fill ${cls}" style="width:${t.notInspected ? 0 : Number(t.health) || 0}%"></div></div>
     </div>
     ${healthBasisLines(t).map(line => `<p class="fleet-pop-basis">${escHtml(line)}</p>`).join('')}
-    <p>${t.anomalies} anomalies</p>
+    <p>${escHtml(String(t.anomalies))} anomalies</p>
     <p>${escHtml(t.location || t.site || '')}</p>
     <p>${escHtml(gps)}</p>
     <p>Last inspection date: ${escHtml(t.lastInspection || '—')}</p>
@@ -1501,20 +1501,20 @@ function renderAssetList(filter = 'all') {
     row.innerHTML = `
       <div class="asset-thumb" aria-hidden="true">${escHtml(t.assetId)}</div>
       <div class="asset-name">
-        <h4>${turbineLabel(t)}</h4>
-        <p>${t.manufacturer} ${t.model}</p>
+        <h4>${escHtml(turbineLabel(t))}</h4>
+        <p>${escHtml(`${t.manufacturer} ${t.model}`)}</p>
       </div>
       <div class="asset-health-col">
-        <span>${healthText(t)}</span>
-        <div class="hbar-bg"><div class="hbar-fill ${cls}" style="width:${t.notInspected ? 0 : t.health}%"></div></div>
+        <span>${escHtml(healthText(t))}</span>
+        <div class="hbar-bg"><div class="hbar-fill ${cls}" style="width:${t.notInspected ? 0 : escHtml(String(t.health))}%"></div></div>
       </div>
-      <div class="asset-anom ${anomClass}">${t.anomalies} anomalies</div>
+      <div class="asset-anom ${anomClass}">${escHtml(String(t.anomalies))} anomalies</div>
       <div class="asset-loc">
-        <span>${t.location}</span>
-        <span class="asset-gps">${t.gps ? `📍 ${t.gps.lat}°N, ${t.gps.lng}°E` : ''}</span>
+        <span>${escHtml(String(t.location))}</span>
+        <span class="asset-gps">${t.gps ? `📍 ${escHtml(`${t.gps.lat}°N, ${t.gps.lng}°E`)}` : ''}</span>
       </div>
-      <div style="font-size:0.7rem;color:var(--c-muted)">Last inspection date: ${t.lastInspection}</div>
-      <button class="view-btn" data-id="${t.id}">View Detail →</button>
+      <div style="font-size:0.7rem;color:var(--c-muted)">Last inspection date: ${escHtml(String(t.lastInspection))}</div>
+      <button class="view-btn" data-id="${escHtml(String(t.id))}">View Detail →</button>
     `;
     row.querySelector('.view-btn').addEventListener('click', () => {
       selectFleetTurbine(t, { openAsset: turbineHasAssetView(t) });
@@ -1566,7 +1566,7 @@ function renderAssetView() {
 function populateTurbineSelector() {
   const sel = document.getElementById('turbine-selector');
   sel.innerHTML = STATE.db.turbines.map(t =>
-    `<option value="${t.id}" ${t.id === STATE.selectedTurbineId ? 'selected' : ''}>${turbineLabel(t)}</option>`
+    `<option value="${escHtml(String(t.id))}" ${t.id === STATE.selectedTurbineId ? 'selected' : ''}>${escHtml(turbineLabel(t))}</option>`
   ).join('');
   sel.onchange = () => {
     STATE.selectedTurbineId = parseInt(sel.value);
@@ -1678,7 +1678,7 @@ function renderTurbineInfo(t) {
 }
 
 function stat(label, value) {
-  return `<div class="info-stat"><span>${label}</span><strong>${value}</strong></div>`;
+  return `<div class="info-stat"><span>${label}</span><strong>${escHtml(String(value))}</strong></div>`;
 }
 
 function setPocEvidenceVisible(show) {
@@ -1781,7 +1781,7 @@ async function renderPartSchematic(turbine, part, epoch = STATE.assetEpoch) {
   if (container) {
     container.innerHTML = `
       <div class="asset-part-placeholder">
-        <strong>${part.replace(/-/g, ' ').toUpperCase()}</strong>
+        <strong>${escHtml(part.replace(/-/g, ' ').toUpperCase())}</strong>
       </div>`;
   }
 }
@@ -3342,12 +3342,12 @@ function renderBlade(turbine, blade, targetEl) {
         const col = colors[d.type] || '#AFDDE5';
         const r = 5 + d.severity * 2;
         return `
-          <g class="defect-hotspot" data-id="${d.id}" cursor="pointer" onclick="openReport('${d.id}')">
+          <g class="defect-hotspot" data-id="${escHtml(String(d.id))}" cursor="pointer" onclick="openReport(${escHtml(JSON.stringify(String(d.id)))})">
             <circle cx="${x}" cy="${y}" r="${r + 6}" fill="${col}" opacity="0.1"/>
             <circle cx="${x}" cy="${y}" r="${r}" fill="${col}" opacity="0.85" stroke="${col}" stroke-width="2">
               <animate attributeName="r" values="${r};${r+3};${r}" dur="2s" repeatCount="indefinite"/>
             </circle>
-            <text x="${x}" y="${y - r - 5}" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="9" fill="${col}">${d.type[0]}-${d.severity}</text>
+            <text x="${x}" y="${y - r - 5}" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="9" fill="${col}">${escHtml(String(d.type[0]))}-${escHtml(String(d.severity))}</text>
           </g>`;
       }).join('')}
     </svg>
@@ -3616,14 +3616,14 @@ function renderDefectsTable(turbine) {
         const typeName = String(d.finding || '').replace(/^(C\d+|H\d+|D\d+)\s+/i, '');
         return `
         <tr class="defect-row ${d.cat >= DOT_MIN_CAT ? 'is-critical' : ''} ${isSel ? 'is-selected' : ''}"
-          data-surface="${d.surface}" data-point="${d.index}" data-finding-id="${escHtml(d.id)}" tabindex="0">
+          data-surface="${escHtml(String(d.surface))}" data-point="${escHtml(String(d.index))}" data-finding-id="${escHtml(d.id)}" tabindex="0">
           <td data-col="id"><span style="font-family:var(--font-mono);font-size:0.73rem;color:${d.color}">${escHtml(d.surface)}-${point}-${escHtml(code)}</span></td>
           <td data-col="surface">${escHtml(d.surface)}</td>
           <td data-col="location" style="font-size:0.75rem">${escHtml(d.surface)} · ${point}</td>
           <td data-col="type"><span class="radial-swatch" style="background:${d.color}"></span> ${escHtml(typeName)}</td>
           <td data-col="radial"><span style="font-family:var(--font-mono);font-size:0.72rem">${where.radial}</span></td>
           <td data-col="dist"><span style="font-family:var(--font-mono);font-size:0.72rem">${where.dist}</span></td>
-          <td data-col="intensity"><span class="sev-pill" style="background:${d.color}22;color:${d.color};border:1px solid ${d.color}">CAT ${d.cat}${d.verify ? ' · Verify' : ''}</span></td>
+          <td data-col="intensity"><span class="sev-pill" style="background:${d.color}22;color:${d.color};border:1px solid ${d.color}">CAT ${escHtml(String(d.cat))}${d.verify ? ' · Verify' : ''}</span></td>
           <td data-col="size" style="font-size:0.72rem">—</td>
           <td data-col="priority"><span class="prio-pill prio-${prio.toLowerCase()}">${prio}</span></td>
           <td data-col="status"><span class="stat-dot-pill pending">Open</span></td>
@@ -3648,19 +3648,19 @@ function renderDefectsTable(turbine) {
       const intensity = `S${d.severity} · ${d.severity_label || priorityFromSeverity(d.severity)}`;
       const isSel = selectedId === d.id;
       return `
-      <tr class="defect-row ${isSel ? 'is-selected' : ''}" data-defect-id="${d.id}" tabindex="0"
-        onclick="selectPocDefect('${d.id}')" onkeydown="if(event.key==='Enter')selectPocDefect('${d.id}')">
-        <td><span style="font-family:var(--font-mono);font-size:0.73rem;color:var(--c-teal)">${pt.point}-${d.id}</span></td>
-        <td>${pt.surface}</td>
-        <td style="font-size:0.75rem">${geo.location}</td>
-        <td>${d.defect_class}</td>
+      <tr class="defect-row ${isSel ? 'is-selected' : ''}" data-defect-id="${escHtml(String(d.id))}" tabindex="0"
+        onclick="selectPocDefect(${escHtml(JSON.stringify(String(d.id)))})" onkeydown="if(event.key==='Enter')selectPocDefect(${escHtml(JSON.stringify(String(d.id)))})">
+        <td><span style="font-family:var(--font-mono);font-size:0.73rem;color:var(--c-teal)">${escHtml(`${pt.point}-${d.id}`)}</span></td>
+        <td>${escHtml(String(pt.surface))}</td>
+        <td style="font-size:0.75rem">${escHtml(String(geo.location))}</td>
+        <td>${escHtml(String(d.defect_class))}</td>
         <td><span style="font-family:var(--font-mono);font-size:0.72rem">${Math.round(geo.pct)}%</span></td>
-        <td><span style="font-family:var(--font-mono);font-size:0.72rem">${geo.distRoot}</span></td>
-        <td><span class="sev-pill sev-${d.severity}">${intensity}</span></td>
+        <td><span style="font-family:var(--font-mono);font-size:0.72rem">${escHtml(String(geo.distRoot))}</span></td>
+        <td><span class="sev-pill sev-${escHtml(String(d.severity))}">${escHtml(intensity)}</span></td>
         <td style="font-size:0.72rem;max-width:160px;">${size}</td>
         <td><span class="prio-pill prio-${prio.toLowerCase()}">${prio}</span></td>
         <td><span class="stat-dot-pill pending">Pending</span></td>
-        <td><button class="review-btn" onclick="event.stopPropagation();reviewPocDefect('${pt.surface}',${pt.pointIndex},'${d.id}')">Review</button></td>
+        <td><button class="review-btn" onclick="event.stopPropagation();reviewPocDefect(${escHtml(JSON.stringify(String(pt.surface)))},${pt.pointIndex},${escHtml(JSON.stringify(String(d.id)))})">Review</button></td>
       </tr>`;
     }).join('') || `<tr><td colspan="11" style="text-align:center;padding:14px;color:var(--c-muted)">${pt.stationImage ? `Station ${pt.surface} ${pt.point} is linked (${formatRadial(pt, turbine)}). No boxed defects on this capture.` : `No station image for ${pt.surface} ${pt.point} (${formatRadial(pt, turbine)}).`}</td></tr>`;
     fill(tbody, html);
@@ -3679,19 +3679,19 @@ function renderDefectsTable(turbine) {
   setStandaloneColumns(false);
   const html = defects.map(d => `
     <tr>
-      <td><span style="font-family:var(--font-mono);font-size:0.73rem;color:var(--c-teal)">${d.id}</span></td>
-      <td>Blade ${d.blade}</td>
-      <td style="font-size:0.75rem">${d.location || ('Blade ' + d.blade)}</td>
-      <td>${d.type}</td>
-      <td><span style="font-family:var(--font-mono);font-size:0.72rem">${d.radialPos || (d.dist + ' m')}</span></td>
-      <td><span style="font-family:var(--font-mono);font-size:0.72rem">${d.dist} m</span></td>
-      <td><span class="sev-pill sev-${d.severity}">${d.intensity || ('SEV-' + d.severity)}</span></td>
-      <td style="font-size:0.72rem">${d.size || '—'}</td>
-      <td><span class="prio-pill prio-${d.priority.toLowerCase()}">${d.priority}</span></td>
-      <td><span class="stat-dot-pill ${d.status.toLowerCase()}">${d.status}</span></td>
-      <td><button class="review-btn" onclick="openReport('${d.id}')">Review</button></td>
+      <td><span style="font-family:var(--font-mono);font-size:0.73rem;color:var(--c-teal)">${escHtml(String(d.id))}</span></td>
+      <td>Blade ${escHtml(String(d.blade))}</td>
+      <td style="font-size:0.75rem">${escHtml(String(d.location || ('Blade ' + d.blade)))}</td>
+      <td>${escHtml(String(d.type))}</td>
+      <td><span style="font-family:var(--font-mono);font-size:0.72rem">${escHtml(String(d.radialPos || (d.dist + ' m')))}</span></td>
+      <td><span style="font-family:var(--font-mono);font-size:0.72rem">${escHtml(String(d.dist))} m</span></td>
+      <td><span class="sev-pill sev-${escHtml(String(d.severity))}">${escHtml(String(d.intensity || ('SEV-' + d.severity)))}</span></td>
+      <td style="font-size:0.72rem">${escHtml(String(d.size || '—'))}</td>
+      <td><span class="prio-pill prio-${escHtml(d.priority.toLowerCase())}">${escHtml(String(d.priority))}</span></td>
+      <td><span class="stat-dot-pill ${escHtml(d.status.toLowerCase())}">${escHtml(String(d.status))}</span></td>
+      <td><button class="review-btn" onclick="openReport(${escHtml(JSON.stringify(String(d.id)))})">Review</button></td>
     </tr>
-  `).join('') || `<tr><td colspan="11" style="text-align:center;padding:14px;color:var(--c-muted)">No defects recorded for Blade ${STATE.selectedBlade}</td></tr>`;
+  `).join('') || `<tr><td colspan="11" style="text-align:center;padding:14px;color:var(--c-muted)">No defects recorded for Blade ${escHtml(String(STATE.selectedBlade))}</td></tr>`;
   fill(tbodyAlt, html);
   updateFindingsSheetMeta();
 }
@@ -4702,7 +4702,7 @@ async function downloadStaticInspectionReport() {
 function populateIngestSelects() {
   const sel = document.getElementById('ig-turbine');
   if (!sel) return;
-  sel.innerHTML = STATE.db.turbines.map(t => `<option value="${t.id}">${turbineLabel(t)}</option>`).join('');
+  sel.innerHTML = STATE.db.turbines.map(t => `<option value="${escHtml(String(t.id))}">${escHtml(turbineLabel(t))}</option>`).join('');
 }
 
 function handleIngest(e) {
@@ -4907,7 +4907,7 @@ function handleFileSelect(e) {
       continue;
     }
     validFiles.push(file);
-    fileList.push(`✓ ${file.name} (${(file.size/1024).toFixed(0)} KB)`);
+    fileList.push(escHtml(`✓ ${file.name} (${(file.size/1024).toFixed(0)} KB)`));
     
     // Auto-store file to localStorage (up to storage limit)
     storeFileToAsset(file);
@@ -4987,7 +4987,7 @@ document.getElementById('file-inp')?.addEventListener('change', function() {
     const objectUrl = URL.createObjectURL(f);
     this.currentObjectUrl = objectUrl;
     prev.innerHTML = `<img src="${objectUrl}" style="max-width:200px;max-height:120px;border-radius:6px;border:1px solid var(--c-border);margin-top:8px;">
-      <p style="font-size:0.75rem;color:var(--c-teal);margin-top:6px;">✓ ${f.name} loaded</p>`;
+      <p style="font-size:0.75rem;color:var(--c-teal);margin-top:6px;">✓ ${escHtml(f.name)} loaded</p>`;
   } else if (f.name.endsWith('.json') || f.type === 'application/json') {
     const reader = new FileReader();
     reader.onload = (e) => {
@@ -4997,12 +4997,12 @@ document.getElementById('file-inp')?.addEventListener('change', function() {
         prev.innerHTML = `<p style="font-size:0.78rem;color:var(--c-teal);margin-top:8px;">✓ JSON Data: Detected ${count} item(s) to import.</p>`;
         document.getElementById('file-inp').parsedJsonData = parsed;
       } catch (err) {
-        prev.innerHTML = `<p style="font-size:0.78rem;color:var(--c-orange);margin-top:8px;">⚠ Invalid JSON: ${err.message}</p>`;
+        prev.innerHTML = `<p style="font-size:0.78rem;color:var(--c-orange);margin-top:8px;">⚠ Invalid JSON: ${escHtml(err.message)}</p>`;
       }
     };
     reader.readAsText(f);
   } else {
-    prev.innerHTML = `<p style="font-size:0.78rem;color:var(--c-teal);margin-top:8px;">✓ File attached: ${f.name} (${(f.size/1024).toFixed(0)} KB)</p>`;
+    prev.innerHTML = `<p style="font-size:0.78rem;color:var(--c-teal);margin-top:8px;">✓ File attached: ${escHtml(f.name)} (${(f.size/1024).toFixed(0)} KB)</p>`;
   }
 });
 
@@ -5027,7 +5027,7 @@ function populateManualSelects() {
   ['md-turbine', 'mi-turbine'].forEach(id => {
     const sel = document.getElementById(id);
     if (sel) sel.innerHTML = STATE.db.turbines.map(t =>
-      `<option value="${t.id}">${turbineLabel(t)}</option>`).join('');
+      `<option value="${escHtml(String(t.id))}">${escHtml(turbineLabel(t))}</option>`).join('');
   });
   // Set today as default date
   const today = new Date().toISOString().slice(0,10);
@@ -5178,7 +5178,7 @@ function addManualRecord(type, title, details) {
   item.className = 'manual-record-item';
   item.innerHTML = `
     <span class="mr-type-badge ${type}">${type.toUpperCase()}</span>
-    <div class="mr-details"><strong>${title}</strong><span>${details}</span></div>
+    <div class="mr-details"><strong>${escHtml(title)}</strong><span>${escHtml(details)}</span></div>
     <span class="mr-time">${time}</span>
   `;
   // Remove placeholder text
@@ -5959,13 +5959,13 @@ function addMQTTLog(customData) {
   const entry = document.createElement('div');
   if (customData) {
     entry.className = `log-entry ${customData.severity >= 4 ? 'crit' : customData.severity >= 3 ? 'warn' : 'ok'}`;
-    entry.innerHTML = `<div class="log-head"><span>INGEST/${customData.device_id}</span><span>${ts}</span></div>
-      <div class="log-payload">${customData.type} • SEV=${customData.severity} • conf=${(customData.confidence*100).toFixed(0)}%</div>`;
+    entry.innerHTML = `<div class="log-head"><span>INGEST/${escHtml(String(customData.device_id))}</span><span>${ts}</span></div>
+      <div class="log-payload">${escHtml(`${customData.type} • SEV=${customData.severity}`)} • conf=${(customData.confidence*100).toFixed(0)}%</div>`;
   } else {
     const cls = evt.severity >= 4 ? 'crit' : evt.severity >= 3 ? 'warn' : 'ok';
     entry.className = `log-entry ${cls}`;
-    entry.innerHTML = `<div class="log-head"><span>${evt.type.toUpperCase()}/${turbine.assetId}</span><span>${ts}</span></div>
-      <div class="log-payload">${evt.template(turbine)}</div>`;
+    entry.innerHTML = `<div class="log-head"><span>${evt.type.toUpperCase()}/${escHtml(String(turbine.assetId))}</span><span>${ts}</span></div>
+      <div class="log-payload">${escHtml(evt.template(turbine))}</div>`;
   }
 
   log.prepend(entry);
@@ -5986,7 +5986,7 @@ function renderNotifications() {
   const panel = document.getElementById('notif-list-items');
   panel.innerHTML = NOTIFICATIONS.map(n => `
     <div class="notif-item ${n.type}">
-      ${n.msg}<span class="notif-time">${n.time}</span>
+      ${escHtml(n.msg)}<span class="notif-time">${n.time}</span>
     </div>
   `).join('') || '<div style="padding:16px;font-size:0.8rem;color:var(--c-muted)">No alerts</div>';
   document.getElementById('notif-badge').textContent = NOTIFICATIONS.length;
@@ -6035,7 +6035,7 @@ function sendAIMessage() {
   const q = input.value.trim();
   if (!q) return;
   input.value = '';
-  addAIMessage(q, 'user');
+  addAIMessage(escHtml(q), 'user');
   setTimeout(() => {
     const resp = processAIQuery(q);
     addAIMessage(resp, 'bot');
@@ -6067,25 +6067,25 @@ function processAIQuery(q) {
     return `<strong>${crits.length} critical/high defects:</strong><br>` +
       crits.map(d => {
         const t = db.turbines.find(t2=>t2.id===d.assetId);
-        return `• ${d.id} — ${d.type} on ${t?.assetId}${d.blade ? ` Blade ${d.blade}` : ''} (SEV-${d.severity})`;
+        return escHtml(`• ${d.id} — ${d.type} on ${t?.assetId}${d.blade ? ` Blade ${d.blade}` : ''} (SEV-${d.severity})`);
       }).join('<br>');
   }
   if (query.includes('lowest health') || query.includes('worst')) {
     const worst = [...rated].sort((a,b) => a.health - b.health)[0];
     if (!worst) return 'No inspected turbines yet.';
-    return `Lowest health: <strong>${turbineLabel(worst)}</strong><br>Health: ${healthPct(worst)} | Status: ${worst.status.toUpperCase()}<br>Anomalies: ${worst.anomalies}<br>Location: ${worst.location}`;
+    return `Lowest health: <strong>${escHtml(turbineLabel(worst))}</strong><br>Health: ${escHtml(`${healthPct(worst)} | Status: ${worst.status.toUpperCase()}`)}<br>Anomalies: ${escHtml(String(worst.anomalies))}<br>Location: ${escHtml(String(worst.location))}`;
   }
   if (query.includes('turbine 3') || query.includes('wtg-003') || query.includes('gujarat')) {
     const t = db.turbines.find(t=>t.assetId==='WTG-003');
     if (!t) return 'Turbine WTG-003 not found.';
-    return `<strong>WTG-003 — ${t.name}</strong><br>Health: ${healthPct(t)}<br>Status: ${t.status.toUpperCase()}<br>Anomalies: ${t.anomalies}<br>Location: ${t.location}`;
+    return `<strong>WTG-003 — ${escHtml(String(t.name))}</strong><br>Health: ${escHtml(healthPct(t))}<br>Status: ${escHtml(t.status.toUpperCase())}<br>Anomalies: ${escHtml(String(t.anomalies))}<br>Location: ${escHtml(String(t.location))}`;
   }
   if (query.includes('action') || query.includes('recommend')) {
     const pending = db.defects.filter(d => d.status === 'Pending').slice(0,4);
     return `<strong>Top Pending Actions:</strong><br>` +
       pending.map(d => {
         const t = db.turbines.find(t2=>t2.id===d.assetId);
-        return `• [${d.priority}] ${t?.assetId} ${d.id}: ${d.action}`;
+        return escHtml(`• [${d.priority}] ${t?.assetId} ${d.id}: ${d.action}`);
       }).join('<br>');
   }
   if (query.includes('how many') || query.includes('count')) {
@@ -6093,21 +6093,21 @@ function processAIQuery(q) {
   }
   if (query.includes('location') || query.includes('gps') || query.includes('where')) {
     return `<strong>Turbine Locations:</strong><br>` +
-      db.turbines.map(t => `• ${t.assetId}: ${t.location} ${t.gps ? `<br>&nbsp;&nbsp;📍 ${t.gps.lat}°N, ${t.gps.lng}°E` : ''}`).join('<br>');
+      db.turbines.map(t => `${escHtml(`• ${t.assetId}: ${t.location} `)}${t.gps ? `<br>&nbsp;&nbsp;📍 ${escHtml(`${t.gps.lat}°N, ${t.gps.lng}°E`)}` : ''}`).join('<br>');
   }
   if (query.includes('delamination')) {
     const d = db.defects.filter(d => d.type === 'Delamination');
     return `Found <strong>${d.length} delamination defects</strong>:<br>` +
-      d.map(x => { const t = db.turbines.find(t2=>t2.id===x.assetId); return `• ${x.id} on ${t?.assetId} Blade ${x.blade} (SEV-${x.severity})`; }).join('<br>');
+      d.map(x => { const t = db.turbines.find(t2=>t2.id===x.assetId); return escHtml(`• ${x.id} on ${t?.assetId} Blade ${x.blade} (SEV-${x.severity})`); }).join('<br>');
   }
   if (query.includes('crack')) {
     const d = db.defects.filter(d => d.type === 'Crack');
     return `Found <strong>${d.length} crack defects</strong>:<br>` +
-      d.map(x => { const t = db.turbines.find(t2=>t2.id===x.assetId); return `• ${x.id} on ${t?.assetId} Blade ${x.blade} — ${x.dist}m from root`; }).join('<br>');
+      d.map(x => { const t = db.turbines.find(t2=>t2.id===x.assetId); return escHtml(`• ${x.id} on ${t?.assetId} Blade ${x.blade} — ${x.dist}m from root`); }).join('<br>');
   }
   if (query.includes('inspection') || query.includes('last')) {
     return `<strong>Last Inspection Dates:</strong><br>` +
-      db.turbines.map(t => `• ${t.assetId}: ${t.lastInspection} (${t.campaign})`).join('<br>');
+      db.turbines.map(t => escHtml(`• ${t.assetId}: ${t.lastInspection} (${t.campaign})`)).join('<br>');
   }
   if (query.includes('help') || query.includes('what can')) {
     return `I can answer questions like:<br>• "Show all critical defects"<br>• "What is fleet health?"<br>• "Which turbine has lowest health?"<br>• "Show turbine locations"<br>• "List all actions"<br>• "How many cracks detected?"`;
@@ -6118,11 +6118,11 @@ function processAIQuery(q) {
   );
   if (matchedT) {
     const defs = db.defects.filter(d => d.assetId === matchedT.id);
-    return `<strong>${turbineLabel(matchedT)}</strong><br>
-      Health: ${healthPct(matchedT)} | Status: ${matchedT.status.toUpperCase()}<br>
-      Location: ${matchedT.location}<br>
-      Defects: ${defs.length} | Anomalies: ${matchedT.anomalies}<br>
-      Last Inspection: ${matchedT.lastInspection}`;
+    return `<strong>${escHtml(turbineLabel(matchedT))}</strong><br>
+      Health: ${escHtml(`${healthPct(matchedT)} | Status: ${matchedT.status.toUpperCase()}`)}<br>
+      Location: ${escHtml(String(matchedT.location))}<br>
+      Defects: ${defs.length} | Anomalies: ${escHtml(String(matchedT.anomalies))}<br>
+      Last Inspection: ${escHtml(String(matchedT.lastInspection))}`;
   }
   return `I couldn't find specific data for that query. Try: "Show critical defects", "Fleet health", "Turbine locations", or "All recommended actions".`;
 }
@@ -6810,7 +6810,7 @@ function fillReportDefects(selectId) {
   sel.innerHTML = rows.length
     ? rows.map(row => {
         const station = row.index ? `P${String(row.index).padStart(2, '0')} · ` : '';
-        return `<option value="${escHtml(row.id)}">${station}CAT ${row.cat} · ${escHtml(row.finding)}</option>`;
+        return `<option value="${escHtml(row.id)}">${station}CAT ${escHtml(String(row.cat))} · ${escHtml(row.finding)}</option>`;
       }).join('')
     : '<option value="">No defects for this selection</option>';
   if (selectId && rows.some(row => row.id === selectId)) sel.value = selectId;
@@ -6924,7 +6924,7 @@ function initReportPicker() {
   if (!turbineSel || turbineSel.dataset.bound) return;
   turbineSel.dataset.bound = '1';
   turbineSel.innerHTML = (STATE.db?.turbines || []).map(t =>
-    `<option value="${t.id}">${escHtml(turbineLabel(t))}</option>`
+    `<option value="${escHtml(String(t.id))}">${escHtml(turbineLabel(t))}</option>`
   ).join('');
   if (STATE.selectedTurbineId) turbineSel.value = String(STATE.selectedTurbineId);
   refreshBladeMenus(STATE.db?.turbines?.find(item => item.id === reportTurbineId()));
@@ -7722,7 +7722,7 @@ function renderPocBboxOverlay(pt, turbine) {
     const geo = defectRadialMetrics(pt, d, turbine);
     const on = selectedId === d.id;
     return `
-      <g class="bbox-all${on ? ' is-on' : ''}" data-id="${d.id}" onclick="selectPocDefect('${d.id}')">
+      <g class="bbox-all${on ? ' is-on' : ''}" data-id="${escHtml(String(d.id))}" onclick="selectPocDefect(${escHtml(JSON.stringify(String(d.id)))})">
         <rect x="${X}" y="${Y}" width="${WW}" height="${HH}" fill="transparent"
           stroke="${col}" stroke-width="${Math.max(2, w * 0.0025)}" opacity="${on ? 1 : 0.85}"/>
         <circle cx="${geo.pin.cx * w}" cy="${geo.pin.cy * h}" r="${Math.max(4, w * 0.006)}"

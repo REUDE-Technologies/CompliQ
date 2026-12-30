@@ -3,6 +3,7 @@ missing boxes by hand or mark a photo unusable, then approves the package. Appro
 change to the package voids it and Upload locks again."""
 from __future__ import annotations
 
+import functools
 from datetime import datetime, timezone
 from typing import Any
 
@@ -25,11 +26,21 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _locked(fn):
+    """Runs fn(ws, ...) holding the inspection's lock: each of these reads review.json, changes it and writes it back."""
+    @functools.wraps(fn)
+    def wrapper(ws: Workspace, *args, **kwargs):
+        with ws.lock:
+            return fn(ws, *args, **kwargs)
+    return wrapper
+
+
 def empty_review() -> dict[str, Any]:
     return {"points": {}, "package": {"approved": False, "by": None, "at": None, "fingerprint": None},
             "history": []}
 
 
+@_locked
 def sync_review(ws: Workspace, items: dict[str, dict], previous: dict[str, dict]) -> dict[str, Any]:
     """After a run: keep the review of photos whose results did not change; reset the rest to pending."""
     review = ws.read("review") or empty_review()
@@ -138,6 +149,7 @@ def _clean_bbox(bbox: dict | None) -> dict:
     return {"x_min": round(x0, 4), "y_min": round(y0, 4), "x_max": round(x1, 4), "y_max": round(y1, 4)}
 
 
+@_locked
 def apply_action(ws: Workspace, cfg: Config, code: str, action: str, by: str | None = None,
                  reason: str | None = None, detection_id: str | None = None, note: str | None = None,
                  cls: str | None = None, bbox: dict | None = None) -> dict:
@@ -233,6 +245,7 @@ def apply_action(ws: Workspace, cfg: Config, code: str, action: str, by: str | N
     return point_view(code, item, rp)
 
 
+@_locked
 def bulk_approve(ws: Workspace, by: str | None, only_clean: bool) -> int:
     items = (ws.read("run") or {}).get("items", {})
     review = ws.read("review") or empty_review()
@@ -251,6 +264,7 @@ def bulk_approve(ws: Workspace, by: str | None, only_clean: bool) -> int:
     return n
 
 
+@_locked
 def approve_package(ws: Workspace, cfg: Config, by: str) -> dict[str, Any]:
     if not (by or "").strip():
         raise ValueError("enter the approver's name")
@@ -269,6 +283,7 @@ def approve_package(ws: Workspace, cfg: Config, by: str) -> dict[str, Any]:
     return summary(ws)
 
 
+@_locked
 def revoke_approval(ws: Workspace, by: str | None) -> dict[str, Any]:
     review = ws.read("review") or empty_review()
     review["package"] = {"approved": False, "by": None, "at": None, "fingerprint": None}

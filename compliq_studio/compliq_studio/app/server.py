@@ -42,6 +42,19 @@ STATIC = Path(__file__).resolve().parent / "static"
 ALLOWED_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
 
 
+def cross_site(request: Request) -> bool:
+    """True when another website's page made this request (an <img>, link or script pointing here). The Studio's own
+    pages send Sec-Fetch-Site: same-origin, typing the address gives "none", and tools such as curl send neither header.
+    Without Sec-Fetch-Site (older browsers) an Origin header must be this app's own."""
+    site = request.headers.get("sec-fetch-site")
+    if site:
+        return site not in ("same-origin", "none")
+    origin = request.headers.get("origin")
+    if origin:
+        return origin.split("://", 1)[-1].rstrip("/").lower() != (request.headers.get("host") or "").lower()
+    return False
+
+
 class JobManager:
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -148,6 +161,9 @@ def create_app(root: str | os.PathLike | None = None) -> FastAPI:
             return JSONResponse({"detail": "This app only answers on localhost"}, 403)
         if request.method in ("POST", "PUT", "DELETE") and request.headers.get("x-studio") != "1":
             return JSONResponse({"detail": "Missing X-Studio header"}, 403)  # blocks cross-site form posts
+        if request.method in ("GET", "HEAD") and request.url.path.startswith("/api/") and cross_site(request):
+            # Other sites must not start paid Cloudflare queries, 15 MB downloads or read local results.
+            return JSONResponse({"detail": "This app only answers its own pages"}, 403)
         return await call_next(request)
 
     def ws_or_404(key: str) -> Workspace:
