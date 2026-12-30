@@ -122,6 +122,38 @@ def test_drawn_box_is_published_as_reviewer(demo_run, fake_cloud):
     assert rows == [("reviewer", "crack", 1.0)] and others == [("model",)]
 
 
+def test_approved_findings_are_published_as_reviewed(demo_run, fake_cloud):
+    """The package is approved in review, so its findings arrive reviewed: the reviewer's CAT in severity, the
+    model's CAT in severity_suggested, 'corrected' where the reviewer changed the class (T19)."""
+    from compliq_studio.cloud import _review_columns
+    cfg, key, _ = demo_run
+    cs, app, db = fake_cloud
+    ws = Workspace(cfg.output_dir, key)
+    code = first_with_findings(ws)
+    model_det = ws.read("run")["items"][code]["detections"][0]
+    new_cls = next(c for c in cfg.classes if c != model_det["class"])
+    apply_action(ws, cfg, code, "relabel_detection", by="SK", detection_id=model_det["detection_id"], cls=new_cls)
+    drawn = next(d["detection_id"] for d in apply_action(ws, cfg, code, "add_detection", by="SK", cls="crack",
+                                                         bbox=BOX)["detections"] if d["manual"])
+    bulk_approve(ws, "SK", only_clean=False)
+    approve_package(ws, cfg, "SK")
+    pkg = {d["detection_id"]: d for p in points_json(ws).values() for d in p["detections"]}
+    Cloud(cs).upload(ws.package_dir, "org-acme", TURBINE, "SK", None)
+    con = sqlite3.connect(db)
+    rows = {r[0]: r[1:] for r in con.execute(
+        "SELECT id, class, severity, severity_suggested, review_status FROM detections")}
+    con.close()
+    relabeled = pkg[model_det["detection_id"]]
+    assert rows[model_det["detection_id"]] == (new_cls, relabeled["severity_suggested"],
+                                               model_det["severity_suggested"], "corrected")
+    assert rows[drawn] == ("crack", pkg[drawn]["severity_suggested"], pkg[drawn]["severity_suggested"], "confirmed")
+    others = [rows[i] for i in pkg if i not in (model_det["detection_id"], drawn)]
+    assert others and all(r[3] == "confirmed" and r[1] == r[2] for r in others)
+    # a package built by an older Studio (no model_class) is published as before: suggested CAT only, pending
+    old = {k: v for k, v in relabeled.items() if k not in ("model_class", "model_severity")}
+    assert _review_columns(old) == (relabeled["severity_suggested"], None, "pending")
+
+
 def test_review_api_accepts_class_and_box(demo_run, monkeypatch):
     from compliq_studio.app import server
     cfg, key, _ = demo_run

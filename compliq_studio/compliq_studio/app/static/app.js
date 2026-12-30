@@ -1221,7 +1221,7 @@ function renderRun() {
   if (finds.length && root.dataset.fsig !== fsig) {
     root.dataset.fsig = fsig;
     const key = j.workspace;
-    $("#rc-thumbs").innerHTML = `<div class="thumbs">${finds.map((e) => `<a href="#/review/${encodeURIComponent(key)}/${encodeURIComponent(e.code)}" title="${e.detections} finding(s)"><img loading="lazy" src="/api/inspections/${encodeURIComponent(key)}/image/${encodeURIComponent(e.code)}?kind=annotated&t=${encodeURIComponent(e.at)}"><span>${esc(e.code)}</span></a>`).join("")}</div>`;
+    $("#rc-thumbs").innerHTML = `<div class="thumbs">${finds.map((e) => `<a href="#/review/${encodeURIComponent(key)}/${encodeURIComponent(e.code)}" title="${e.detections} finding(s)"><img loading="lazy" src="/api/inspections/${encodeURIComponent(key)}/image/${encodeURIComponent(e.code)}?kind=athumb&t=${encodeURIComponent(e.at)}"><span>${esc(e.code)}</span></a>`).join("")}</div>`;
   }
   const lsig = String((j.events || []).length) + j.state;
   if (root.dataset.lsig !== lsig) {
@@ -2101,11 +2101,15 @@ async function viewSettings() {
 }
 
 /* ---------------------------------------------------------------- job polling */
-let pollTimer = null;
-function pollSoon() { clearTimeout(pollTimer); pollTimer = setTimeout(pollJob, 250); }
+let pollTimer = null, pollSeq = 0;
+function pollSoon() { pollSeq++; clearTimeout(pollTimer); pollTimer = setTimeout(pollJob, 250); }
 async function pollJob() {
-  let job = null;
-  try { job = await api.get("/api/job"); } catch { /* server restarting */ }
+  const seq = pollSeq;
+  let job = null, failed = false;
+  try { job = await api.get("/api/job"); } catch { failed = true; /* server restarting */ }
+  // pollSoon() ran while this request was out (e.g. a job was just started): this answer may predate the job, and the
+  // poll pollSoon() scheduled takes over, so leave S.job and the timer to it.
+  if (seq !== pollSeq) return;
   const prev = S.job;
   S.job = job;
   const chip = $("#jobchip");
@@ -2144,8 +2148,14 @@ async function pollJob() {
       if (view.startsWith("#/upload/")) setTimeout(() => viewUpload(job.workspace), job.state === "done" ? 1500 : 0);
     } else if (job.state !== "done") toast(job.error || "Job failed", "bad");
   }
-  pollTimer = setTimeout(pollJob, job && job.state === "running" ? 700 : 2500);
+  // Poll while a job runs (or the server is unreachable); when idle or the tab is hidden, stop until the tab is
+  // shown again, the user navigates, or a job is started here (pollSoon).
+  clearTimeout(pollTimer);
+  pollTimer = null;
+  if (!document.hidden && (failed || (job && job.state === "running"))) pollTimer = setTimeout(pollJob, failed ? 2500 : 700);
 }
+document.addEventListener("visibilitychange", () => { if (!document.hidden) pollSoon(); });
+window.addEventListener("hashchange", () => { if (!pollTimer) pollSoon(); });
 
 /* ---------------------------------------------------------------- boot */
 (async function boot() {
