@@ -292,7 +292,7 @@ admin.delete("/organizations/:orgKey", requireGlobalAdmin, async (c) => {
     ]);
   } catch (e) {
     if (!/no such table/i.test(e instanceof Error ? e.message : String(e))) throw e;
-    queued = false;   // migration 0005 not applied yet: the old order, files first and then the rows
+    queued = false;   // migration 0006 not applied yet: the old order, files first and then the rows
   }
   if (queued) {
     try { await drainR2Prefix(db, c.env.FILES, prefix, ORG_DELETE_PAGES); }
@@ -311,7 +311,7 @@ admin.delete("/organizations/:orgKey", requireGlobalAdmin, async (c) => {
     removedDataRecords: counts!.data });
 });
 
-// ---------- files of deleted organizations (r2_cleanup, migration 0005) ----------
+// ---------- files of deleted organizations (r2_cleanup, migration 0006) ----------
 const ORG_DELETE_PAGES = 10;     // pages of 1000 files deleted inside the delete request itself
 const CLEANUP_PAGES = 20;        // pages per daily run, over all folders (each page: one list + one delete)
 
@@ -346,7 +346,7 @@ export async function cleanupDeletedFiles(db: D1Database, files: R2Bucket) {
   try {
     rows = (await db.prepare("SELECT prefix FROM r2_cleanup ORDER BY created_at LIMIT 20").all<{ prefix: string }>()).results;
   } catch (e) {
-    if (/no such table/i.test(e instanceof Error ? e.message : String(e))) return;   // migration 0005 not applied yet
+    if (/no such table/i.test(e instanceof Error ? e.message : String(e))) return;   // migration 0006 not applied yet
     throw e;
   }
   let budget = CLEANUP_PAGES;
