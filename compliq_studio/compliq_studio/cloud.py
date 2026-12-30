@@ -52,6 +52,18 @@ DISCARDING = ("This upload was discarded or deleted in CompliQ (perhaps on anoth
               "half-way. Discard it again to finish, then upload again.")
 
 
+def _review_columns(d: dict) -> tuple[int | None, int | None, str]:
+    """(severity_suggested, severity, review_status) of a packaged finding. Packages that record what the model found
+    (model_class / model_severity) were approved in the Studio's review: the finding is published as reviewed, with
+    the reviewer's CAT in severity ('corrected' when the reviewer changed the class) and the model's CAT in
+    severity_suggested. Packages built before that stay as they were published before: suggested CAT only, 'pending'."""
+    if "model_class" not in d:
+        return d["severity_suggested"], None, "pending"
+    model_cat = d.get("model_severity")
+    status = "corrected" if d["model_class"] is not None and d["model_class"] != d["class"] else "confirmed"
+    return (model_cat if model_cat is not None else d["severity_suggested"]), d["severity_suggested"], status
+
+
 def analysis_status_of(rec: dict) -> str:
     """A package record's analysis status; records from before selective inference were all analysed."""
     if rec.get("status") != "inspected":
@@ -937,10 +949,11 @@ class Cloud:
                 + ([analysis_status_of(rec)] if with_status else []))
             for d in rec_dets:
                 b = d["bbox"]
+                suggested, severity, review_status = _review_columns(d)
                 dets.append([d["detection_id"], d["class"], d["confidence"], b["x_min"], b["y_min"], b["x_max"],
-                             b["y_max"], d.get("length_mm"), d.get("width_mm"), d["severity_suggested"],
+                             b["y_max"], d.get("length_mm"), d.get("width_mm"), suggested,
                              d.get("severity_reason"), "reviewer" if d.get("source") == "reviewer" else "model",
-                             rec["position_code"]])
+                             rec["position_code"], severity, review_status])
         stmts: list[tuple[str, list[Any]]]
         # Every write of points and findings below runs only while the row is still a draft: a run that lost a race
         # to another laptop's publish (or to a discard) then writes nothing, and its publish step finds out.
@@ -981,11 +994,11 @@ class Cloud:
             + ", ".join(f"{c} = excluded.{c}" for c in point_cols[2:]), fixed=[iid])
         stmts += _multi_row(
             """INSERT INTO detections (id, point_id, inspection_id, class, confidence, x_min, y_min, x_max, y_max,
-                 length_mm, width_mm, severity_suggested, severity_reason, source)
+                 length_mm, width_mm, severity_suggested, severity_reason, source, severity, review_status)
                SELECT v.column2, p.id, p.inspection_id, v.column3, v.column4, v.column5, v.column6, v.column7,
-                      v.column8, v.column9, v.column10, v.column11, v.column12, v.column13
+                      v.column8, v.column9, v.column10, v.column11, v.column12, v.column13, v.column15, v.column16
                  FROM (VALUES """,
-            "({seq}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", dets,
+            "({seq}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", dets,
             """) v JOIN inspection_points p ON p.inspection_id = ? AND p.position_code = v.column14
                 WHERE NOT EXISTS (SELECT 1 FROM detections d WHERE d.id = v.column2 AND d.inspection_id = ?)
                   AND """ + still_uploading + """

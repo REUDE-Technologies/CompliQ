@@ -5,6 +5,7 @@ One background job runs at a time (a model run, an upload, or making sample data
 from __future__ import annotations
 
 import copy
+import logging
 import os
 import platform
 import subprocess
@@ -39,6 +40,7 @@ from ..validator import validate_package
 from ..workspace import Workspace
 
 STATIC = Path(__file__).resolve().parent / "static"
+log = logging.getLogger(__name__)
 ALLOWED_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
 
 
@@ -364,7 +366,10 @@ def create_app(root: str | os.PathLike | None = None) -> FastAPI:
     @app.get("/api/local")
     def local_run(code: str, date: str) -> dict[str, Any]:
         """Whether this laptop already has an inspection of this turbine on this date (the upload reuses it)."""
-        ws = Workspace(cfg().output_dir, Workspace.key_for(code.upper(), date[:10]))
+        try:
+            ws = Workspace(cfg().output_dir, Workspace.key_for(code.upper(), date[:10]))
+        except ValueError:
+            raise HTTPException(400, "Invalid turbine code or date") from None
         if not ws.exists():
             return {"exists": False, "key": ws.key}
         return {"exists": True, **local_state(ws)}
@@ -565,7 +570,13 @@ def create_app(root: str | os.PathLike | None = None) -> FastAPI:
 
     @app.get("/api/inspections")
     def inspections() -> list[dict[str, Any]]:
-        return [ws_summary(ws) for ws in Workspace.list_all(cfg().output_dir)]
+        out = []
+        for ws in Workspace.list_all(cfg().output_dir):
+            try:                               # one unreadable folder must not hide the others
+                out.append(ws_summary(ws))
+            except Exception as e:
+                log.warning("skipping unreadable inspection folder %s: %s: %s", ws.key, e.__class__.__name__, e)
+        return out
 
     @app.get("/api/inspections/{key}")
     def inspection(key: str) -> dict[str, Any]:
@@ -643,18 +654,25 @@ def create_app(root: str | os.PathLike | None = None) -> FastAPI:
             raise HTTPException(404, "Inspection not found") from None
         if not (parse_blade_code(code) or parse_component_code(code)):
             raise HTTPException(404, "Unknown position code")
-        if kind == "thumb":                    # small copy for the photo-selection grid
-            src = ws.webp_dir / f"{code}.webp"
-            path = ws.qa_dir / "thumbs" / f"{code}.jpg"
+        if kind in ("thumb", "athumb"):        # small copies: photo-selection grid, findings on the run screen
+            annotated = kind == "athumb"
+            src = (ws.annotated_dir / f"{code}.jpg") if annotated else (ws.webp_dir / f"{code}.webp")
+            path = ws.qa_dir / "thumbs" / (f"{code}.annotated.jpg" if annotated else f"{code}.jpg")
             if src.exists() and (not path.exists() or path.stat().st_mtime < src.stat().st_mtime):
                 from PIL import Image
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with Image.open(src) as im:
                     im = im.convert("RGB")
-                    im.thumbnail((320, 320))
-                    tmp = path.with_suffix(".jpg.tmp")
-                    im.save(tmp, "JPEG", quality=72)
-                os.replace(tmp, path)
+                    im.thumbnail((480, 480) if annotated else (320, 320))
+                    # unique temp name: two requests for the same preview must not write one file
+                    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+                    im.save(tmp, "JPEG", quality=80 if annotated else 72)
+                try:
+                    os.replace(tmp, path)
+                except OSError:                  # another request just put its copy there (Windows: file in use)
+                    tmp.unlink(missing_ok=True)
+                    if not path.exists():
+                        raise
         else:
             path = (ws.webp_dir / f"{code}.webp") if kind == "webp" else (ws.annotated_dir / f"{code}.jpg")
         if not path.exists():
@@ -732,7 +750,10 @@ def create_app(root: str | os.PathLike | None = None) -> FastAPI:
         insp = ws.read("inspection")
         insp["turbine_code"] = code
         if length not in (None, ""):
-            insp["blade_length_m"] = float(length)
+            try:
+                insp["blade_length_m"] = float(length)
+            except (TypeError, ValueError):
+                raise HTTPException(400, "Blade length must be a number") from None
         if body.get("org_id"):
             insp["cloud_target"] = {"org_id": body["org_id"], "org_name": body.get("org_name")}
         ws.write("inspection", insp)

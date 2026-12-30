@@ -2,6 +2,7 @@
 length, and DJI XMP values (laser range distance, relative altitude) when the camera has them."""
 from __future__ import annotations
 
+import logging
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -9,6 +10,7 @@ from typing import Any
 
 from PIL import Image
 
+log = logging.getLogger(__name__)
 _EXIF_IFD = 0x8769
 _TAG_MAKE, _TAG_MODEL, _TAG_DATETIME = 271, 272, 306
 _TAG_DT_ORIGINAL, _TAG_OFFSET_ORIGINAL, _TAG_SUBSEC_ORIGINAL = 36867, 36881, 37521
@@ -81,8 +83,8 @@ def read_meta(path: Path, default_tz: str = "+05:30") -> dict[str, Any]:
                     meta["focal_length_mm"] = round(float(focal), 3) or None
                 except (TypeError, ValueError, ZeroDivisionError):
                     pass
-    except Exception:
-        return meta
+    except Exception as e:                       # still read the XMP below: the laser distance lives there
+        log.warning("could not read EXIF from %s: %s: %s", path, e.__class__.__name__, e)
     xmp = read_xmp(path)
     if xmp:
         lrf = _xmp_float(xmp, "LRFTargetDistance")

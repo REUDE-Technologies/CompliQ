@@ -28,11 +28,21 @@ def model_label(model: dict | None) -> str | None:
     return f"{name} · tiles 640" if name and (model or {}).get("mode") == "tiles640" else name
 
 
-def _public_detection(d: dict) -> dict:
+def _public_detection(d: dict, model: dict | None = None) -> dict:
     out = {k: d[k] for k in DETECTION_FIELDS}
     if d.get("source") == "reviewer":          # drawn by hand in review (D1 detections.source = 'reviewer')
         out["source"] = "reviewer"
+    # What the model itself found (null for a box drawn by hand). A published package is always approved in review,
+    # so cloud.upload writes class and severity_suggested above as the reviewed finding and keeps the model's CAT
+    # in D1 severity_suggested.
+    out["model_class"] = model["class"] if model else None
+    out["model_severity"] = model["severity_suggested"] if model else None
     return out
+
+
+def _package_detections(item: dict, review_point: dict | None) -> list[dict]:
+    model = {d["detection_id"]: d for d in item.get("detections", [])}
+    return [_public_detection(d, model.get(d["detection_id"])) for d in kept_detections(item, review_point or {})]
 
 
 def kept_detections(item: dict, review_point: dict) -> list[dict]:
@@ -87,7 +97,7 @@ def _blade_record(code: str, item: dict | None, rp: dict | None, blade_length: f
         "image_height": item.get("image_height") if inspected else None,
         "mm_per_px": item.get("mm_per_px") if inspected else None,
         "analysis_status": record_analysis_status(status, item),
-        "detections": [_public_detection(d) for d in kept_detections(item, rp or {})] if inspected else [],
+        "detections": _package_detections(item, rp) if inspected else [],
     }
 
 
@@ -107,7 +117,7 @@ def _component_record(code: str, item: dict, rp: dict | None) -> dict:
         "captured_at": item.get("captured_at"),
         "drone_altitude_m": item.get("relative_altitude_m"),
         "analysis_status": record_analysis_status(status, item),
-        "detections": [_public_detection(d) for d in kept_detections(item, rp or {})] if inspected else [],
+        "detections": _package_detections(item, rp) if inspected else [],
     }
 
 
