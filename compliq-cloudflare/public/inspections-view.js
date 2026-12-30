@@ -434,6 +434,7 @@
     early = { route, all, job: api(route) };
     early.job.catch(() => {});   // a failure is handled where the answer is used
   }
+  const failedJobs = new WeakSet();   // shared requests whose failure was already shown
   function turbinesFor(scope) {
     const route = turbinesRoute(scope);
     if (early?.all && scope?.orgId) return early.job;
@@ -445,10 +446,16 @@
     if (!db || !Array.isArray(db.turbines) || !window.CompliQApi?.hasSession()) return 0;
     let turbines = [];
     // scope = { orgId, orgName }: the global admin viewing another organization on the dashboard.
-    try { turbines = (await turbinesFor(scope)).turbines || []; }
+    const job = turbinesFor(scope);
+    try { turbines = (await job).turbines || []; }
     catch (e) {
-      // not the same as "no inspection turbines": the health and findings on screen may be out of date
-      toast(`Could not load the latest inspection results${scope?.orgName ? ` for ${scope.orgName}` : ''}: ${e?.message || 'unknown error'}`, 'error');
+      // not the same as "no inspection turbines": the health and findings on screen may be out of date.
+      // The shared 'All organizations' request is one failure, not one per organization: one toast, no org name.
+      const shared = early?.all && early.job === job;
+      if (shared && failedJobs.has(job)) return 0;
+      if (shared) failedJobs.add(job);
+      const where = !shared && scope?.orgName ? ` for ${scope.orgName}` : '';
+      toast(`Could not load the latest inspection results${where}: ${e?.message || 'unknown error'}`, 'error');
       return 0;
     }
     const u = user() || {};

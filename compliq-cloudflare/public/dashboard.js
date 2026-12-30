@@ -628,10 +628,26 @@ function whenOrgTurbineActive(id, render) {
   activateOrgTurbine(key).then(() => {
     if (ORG_INSP.activeId === key) render();
     else if (ticket === ORG_INSP.ticket && orgInspectionFailed(turbine, null)) {
+      revertToActiveOrgTurbine(key);
       showToast(`Could not load the inspection for ${turbine.assetId || 'this turbine'}. Try again.`, 'error');
     }
   });
   return false;
+}
+
+/**
+ * After `failedKey` failed to load, the panels still show the active turbine: point the selection and the
+ * pickers back at it, so the screen never shows one turbine's results under another turbine's name.
+ */
+function revertToActiveOrgTurbine(failedKey) {
+  const active = ORG_INSP.activeId ? orgTurbineById(ORG_INSP.activeId) : null;
+  if (!active) return;
+  if (String(orgTurbineById(STATE.selectedTurbineId)?.id ?? '') === failedKey) STATE.selectedTurbineId = active.id;
+  const assetSel = document.getElementById('turbine-selector');
+  if (assetSel && assetSel.value === failedKey) assetSel.value = String(active.id);
+  const reportSel = document.getElementById('report-turbine');
+  if (reportSel && reportSel.value === failedKey
+      && [...reportSel.options].some(o => o.value === String(active.id))) reportSel.value = String(active.id);
 }
 
 /** The turbine whose findings the current screen shows. */

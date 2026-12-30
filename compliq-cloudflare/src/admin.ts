@@ -344,7 +344,13 @@ async function drainR2Prefix(db: D1Database, files: R2Bucket, prefix: string, pa
 export async function cleanupDeletedFiles(db: D1Database, files: R2Bucket) {
   let rows: { prefix: string }[];
   try {
-    rows = (await db.prepare("SELECT prefix FROM r2_cleanup ORDER BY created_at LIMIT 20").all<{ prefix: string }>()).results;
+    // Only folders that can be drained (an organization's own folder, organization gone) count towards the 20, so a
+    // line that never qualifies cannot hold the queue up.
+    rows = (await db.prepare(
+      `SELECT c.prefix FROM r2_cleanup c
+        WHERE c.prefix LIKE 'org/%/'
+          AND NOT EXISTS (SELECT 1 FROM organizations o WHERE o.id = substr(c.prefix, 5, length(c.prefix) - 5))
+        ORDER BY c.created_at LIMIT 20`).all<{ prefix: string }>()).results;
   } catch (e) {
     if (/no such table/i.test(e instanceof Error ? e.message : String(e))) return;   // migration 0006 not applied yet
     throw e;
