@@ -784,13 +784,18 @@ let adminOverviewData = null;
 function getUsers() {
   return JSON.parse(localStorage.getItem(USERS_KEY) || '[]');
 }
-function saveUsers(users) {
+// users: the whole cached list (kept in this browser); changed: only the account(s) this action changed. Only those
+// are sent, so other admins' newer changes to the rest of the list are not overwritten with this page's old copy.
+function saveUsers(users, changed = users) {
   const safeUsers = users.map(user => { const safe = { ...user }; delete safe.password; return safe; });
   localStorage.setItem(USERS_KEY, JSON.stringify(safeUsers));
   if (!window.CompliQApi?.hasSession()) return Promise.reject(new Error('Your admin session has expired. Please sign in again.'));
   const removed = new Set(JSON.parse(localStorage.getItem('compliq_deleted_user_emails') || '[]').map(email => String(email).trim().toLowerCase()));
-  const syncable = users.filter(user => !removed.has(String(user.email || '').trim().toLowerCase()));
-  return CompliQApi.request('/admin/users/sync', { method: 'POST', body: JSON.stringify({ users: syncable }) }).then(async result => {
+  const syncable = changed.filter(user => !removed.has(String(user.email || '').trim().toLowerCase()));
+  const sent = syncable.length
+    ? CompliQApi.request('/admin/users/sync', { method: 'POST', body: JSON.stringify({ users: syncable }) })
+    : Promise.resolve({ success: true, synced: 0 });
+  return sent.then(async result => {
     try {
       adminOverviewData = await CompliQApi.request('/admin/overview');
       localStorage.setItem('compliq_admin_overview_cache', JSON.stringify(adminOverviewData));
@@ -798,6 +803,10 @@ function saveUsers(users) {
     if (activeTab === 'overview') renderOverview();
     return result;
   });
+}
+// One account (email + organization + sector) with only the fields an action changed.
+function userChange(user, fields) {
+  return { email: user.email, org: user.org, orgKey: user.orgKey, sector: user.sector, ...fields };
 }
 function getNum(key) {
   return parseInt(localStorage.getItem(key) || '0', 10);
@@ -1210,8 +1219,9 @@ async function addAccount() {
   if (users.some(user => user.email.toLowerCase() === email)) { alert('An account with this email already exists.'); return; }
   const deletedEmails = JSON.parse(localStorage.getItem('compliq_deleted_user_emails') || '[]').filter(savedEmail => String(savedEmail).toLowerCase() !== email);
   localStorage.setItem('compliq_deleted_user_emails', JSON.stringify(deletedEmails));
-  users.push({ firstName, lastName, org, orgKey: organizationKey(org), email, password, role, sector: 'wind', status: 'active', createdAt: new Date().toISOString() });
-  try { await saveUsers(users); }
+  const added = { firstName, lastName, org, orgKey: organizationKey(org), email, password, role, sector: 'wind', status: 'active', createdAt: new Date().toISOString() };
+  users.push(added);
+  try { await saveUsers(users, [added]); }
   catch (error) { alert(error.message || 'Could not save this account in MongoDB.'); return; }
   document.getElementById('new-user-first').value = '';
   document.getElementById('new-user-last').value = '';
@@ -1224,28 +1234,39 @@ async function addAccount() {
 async function updateRole(email, newRole) {
   const users = getUsers();
   const idx = users.findIndex(u=>u.email===email);
-  if (idx>-1) { users[idx].role = newRole; try { await saveUsers(users); } catch (error) { alert(error.message || 'Could not save role change.'); } }
+  if (idx>-1) { users[idx].role = newRole; try { await saveUsers(users, [userChange(users[idx], { role: newRole })]); } catch (error) { alert(error.message || 'Could not save role change.'); } }
 }
 
 async function removeUser(email) {
   if (!confirm(`Remove user ${email}? This cannot be undone.`)) return;
   const normalizedEmail = String(email || '').trim().toLowerCase();
   const users = getUsers();
-  const remainingUsers = users.filter(user => String(user.email || '').trim().toLowerCase() !== normalizedEmail);
-  if (remainingUsers.length === users.length) {
+  // Only this one account: the same email can also have accounts in other organizations or sectors.
+  const target = users.find(user => String(user.email || '').trim().toLowerCase() === normalizedEmail);
+  const remainingUsers = users.filter(user => user !== target);
+  if (!target) {
     alert('That account was not found. Refresh the user list and try again.');
     return;
   }
+  const query = new URLSearchParams({ email: normalizedEmail });
+  const targetOrgKey = target.orgKey || (target.org ? organizationKey(target.org) : '');
+  if (targetOrgKey) query.set('orgKey', targetOrgKey);
+  if (target.sector) query.set('sector', target.sector);
   try {
-    await CompliQApi.request(`/admin/users?email=${encodeURIComponent(normalizedEmail)}`, { method: 'DELETE' });
+    const result = await CompliQApi.request(`/admin/users?${query}`, { method: 'DELETE' });
+    if (result && result.deleted === 0) {
+      alert('That account was not found. Refresh the user list and try again.');
+      return;
+    }
   } catch (error) {
     alert(error.message || 'Could not remove the account from MongoDB.');
     return;
   }
-  try { await saveUsers(remainingUsers); }
+  try { await saveUsers(remainingUsers, []); }
   catch (error) { alert(error.message || 'Could not synchronize remaining accounts.'); return; }
   const deletedEmails = new Set(JSON.parse(localStorage.getItem('compliq_deleted_user_emails') || '[]').map(savedEmail => String(savedEmail).trim().toLowerCase()));
-  deletedEmails.add(normalizedEmail);
+  // remembered as deleted only when no other account with this email is left (those must still sync)
+  if (!remainingUsers.some(user => String(user.email || '').trim().toLowerCase() === normalizedEmail)) deletedEmails.add(normalizedEmail);
   localStorage.setItem('compliq_deleted_user_emails', JSON.stringify([...deletedEmails]));
 
   const activeSessions = JSON.parse(localStorage.getItem('compliq_active_sessions') || '{}');
@@ -1942,7 +1963,7 @@ async function renderDemoRequests() {
 function approveUser(email) {
   const users = getUsers();
   const idx = users.findIndex(u=>u.email===email);
-  if (idx>-1) { users[idx].status = 'active'; saveUsers(users); }
+  if (idx>-1) { users[idx].status = 'active'; saveUsers(users, [userChange(users[idx], { status: 'active' })]); }
   renderApprovals();
   updatePendingBadge();
 }
@@ -1950,7 +1971,7 @@ function approveUser(email) {
 function rejectUser(email) {
   const users = getUsers();
   const idx = users.findIndex(u=>u.email===email);
-  if (idx>-1) { users[idx].status = 'rejected'; saveUsers(users); }
+  if (idx>-1) { users[idx].status = 'rejected'; saveUsers(users, [userChange(users[idx], { status: 'rejected' })]); }
   renderApprovals();
   updatePendingBadge();
 }

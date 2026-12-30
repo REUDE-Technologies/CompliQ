@@ -279,18 +279,91 @@ admin.delete("/organizations/:orgKey", requireGlobalAdmin, async (c) => {
             (SELECT COUNT(*) FROM sessions s JOIN users u ON u.id = s.user_id WHERE u.org_id = ?1) AS sessions,
             (SELECT COUNT(*) FROM fleet_data WHERE org_id = ?1) AS data`).bind(org!.id)
     .first<{ users: number; sessions: number; data: number }>();
-  // Files first (inspection images, JSON store), then the rows; ON DELETE CASCADE removes users, sessions, inspections.
-  let cursor: string | undefined;
-  for (let page = 0; page < 40; page++) {
-    const list = await c.env.FILES.list({ prefix: `org/${org!.id}/`, cursor, limit: 1000 });
-    if (list.objects.length) await c.env.FILES.delete(list.objects.map((o) => o.key));
-    if (!list.truncated) break;
-    cursor = list.cursor;
+  // Rows first, in one batch with a note of the org's file folder: the organization disappears at once (ON DELETE
+  // CASCADE removes users, sessions, inspections) and no row is ever left pointing at a deleted photo. Its files
+  // (inspection images, JSON store, covers) are then deleted here as far as one request allows, and the daily cron
+  // (cleanupDeletedFiles) finishes the folder however large it is.
+  const prefix = `org/${org!.id}/`;
+  let queued = true;
+  try {
+    await db.batch([
+      db.prepare("INSERT OR IGNORE INTO r2_cleanup (prefix, reason) VALUES (?, ?)").bind(prefix, `organization ${orgKey} deleted`),
+      db.prepare("DELETE FROM organizations WHERE id = ?").bind(org!.id),
+    ]);
+  } catch (e) {
+    if (!/no such table/i.test(e instanceof Error ? e.message : String(e))) throw e;
+    queued = false;   // migration 0006 not applied yet: the old order, files first and then the rows
   }
-  await db.prepare("DELETE FROM organizations WHERE id = ?").bind(org!.id).run();
+  if (queued) {
+    try { await drainR2Prefix(db, c.env.FILES, prefix, ORG_DELETE_PAGES); }
+    catch (e) { console.error("Organization files left for the daily clean-up:", e instanceof Error ? e.message : e); }
+  } else {
+    let cursor: string | undefined;
+    for (let page = 0; page < 40; page++) {
+      const list = await c.env.FILES.list({ prefix, cursor, limit: 1000 });
+      if (list.objects.length) await c.env.FILES.delete(list.objects.map((o) => o.key));
+      if (!list.truncated) break;
+      cursor = list.cursor;
+    }
+    await db.prepare("DELETE FROM organizations WHERE id = ?").bind(org!.id).run();
+  }
   return c.json({ success: true, organization: org!.name, removedUsers: counts!.users, revokedSessions: counts!.sessions,
     removedDataRecords: counts!.data });
 });
+
+// ---------- files of deleted organizations (r2_cleanup, migration 0006) ----------
+const ORG_DELETE_PAGES = 10;     // pages of 1000 files deleted inside the delete request itself
+const CLEANUP_PAGES = 20;        // pages per daily run, over all folders (each page: one list + one delete)
+
+/**
+ * Deletes up to `pages` pages of files under a queued prefix. Always lists from the start (deleted keys are gone),
+ * so it can stop and resume anywhere. When the folder is empty its r2_cleanup line is removed. Returns the pages used.
+ */
+async function drainR2Prefix(db: D1Database, files: R2Bucket, prefix: string, pages: number) {
+  let used = 0;
+  let deleted = 0;
+  let empty = false;
+  try {
+    while (used < pages) {
+      const list = await files.list({ prefix, limit: 1000 });
+      used++;
+      if (list.objects.length) {
+        await files.delete(list.objects.map((o) => o.key));
+        deleted += list.objects.length;
+      }
+      if (!list.truncated) { empty = true; break; }
+    }
+  } finally {
+    if (empty) await db.prepare("DELETE FROM r2_cleanup WHERE prefix = ?").bind(prefix).run();
+    else if (deleted) await db.prepare("UPDATE r2_cleanup SET deleted = deleted + ? WHERE prefix = ?").bind(deleted, prefix).run();
+  }
+  return used;
+}
+
+/** Daily cron: keeps deleting the queued folders of deleted organizations until each is empty. */
+export async function cleanupDeletedFiles(db: D1Database, files: R2Bucket) {
+  let rows: { prefix: string }[];
+  try {
+    // Only folders that can be drained (an organization's own folder, organization gone) count towards the 20, so a
+    // line that never qualifies cannot hold the queue up.
+    rows = (await db.prepare(
+      `SELECT c.prefix FROM r2_cleanup c
+        WHERE c.prefix LIKE 'org/%/'
+          AND NOT EXISTS (SELECT 1 FROM organizations o WHERE o.id = substr(c.prefix, 5, length(c.prefix) - 5))
+        ORDER BY c.created_at LIMIT 20`).all<{ prefix: string }>()).results;
+  } catch (e) {
+    if (/no such table/i.test(e instanceof Error ? e.message : String(e))) return;   // migration 0006 not applied yet
+    throw e;
+  }
+  let budget = CLEANUP_PAGES;
+  for (const { prefix } of rows) {
+    // only an organization's own folder, and only once that organization is gone
+    const id = /^org\/([^/]+)\/$/.exec(prefix)?.[1];
+    if (!id || await db.prepare("SELECT 1 FROM organizations WHERE id = ?").bind(id).first()) continue;
+    if (budget <= 0) break;
+    budget -= await drainR2Prefix(db, files, prefix, budget);
+  }
+}
 
 // ---------- fleet details of another organization's turbines (global admin only; REUDE's turbines stay untouched) ----------
 // The dashboard reloads these columns from D1 on every visit, so this is where location, megawatts and the rest are fixed.

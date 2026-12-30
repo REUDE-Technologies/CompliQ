@@ -9,14 +9,22 @@ There are two parts:
 
 | Part | What | Needed for |
 |---|---|---|
-| **A. Database** | migration `0003_analysis_status.sql`: one new column | publishing inspections where some photos were not run through the model |
+| **A. Database** | migration `0005_analysis_status.sql`: one new column | publishing inspections where some photos were not run through the model |
 | **B. Worker / dashboard** | show `uploading` inspections as **In progress** to admins; show `not_analysed` points as **Not analysed** | admins seeing uploads early; never showing an unchecked photo as clean |
 
 Nothing in R2 changes: images stay at `org/{org_id}/insp/{inspection_id}/{code}.webp`.
 
-> **Order matters.** Apply A, deploy B, then tell the ML team. A on its own is safe (every existing row becomes
-> `analysed`), but once A is on, the studio will publish inspections with not-analysed photos. If the Worker
-> doesn't show them as Not analysed yet, those photos would look clean on the dashboard.
+> **Order matters: never apply A on its own.** Apply A only in the same deploy as B (the Worker and dashboard
+> change that returns `analysis_status` and never counts a `not_analysed` photo as clean), then tell the ML team.
+> Existing rows are not at risk (every one becomes `analysed`), but as soon as the column exists the studio
+> publishes inspections with not-analysed photos. Without B those photos look clean on the dashboard (health
+> 100 %, "no findings" in reports). Until B is ready, leave A unapplied: the studio then simply refuses to publish
+> partly analysed inspections, and fully analysed ones publish as before.
+>
+> **Numbering.** In `compliq-cloudflare/migrations/` this migration is **`0005_analysis_status.sql`**
+> (`0003_clients.sql` and `0004_perf_indexes.sql` already exist). Older copies of this document and of the Studio
+> called it `0003_analysis_status.sql`; it is the same file. The Studio checks for the column, not the file name,
+> so either name works for it.
 
 ---
 
@@ -24,11 +32,12 @@ Nothing in R2 changes: images stay at `org/{org_id}/insp/{inspection_id}/{code}.
 
 ### 1. Add the migration file
 
-Copy `docs/migrations/0003_analysis_status.sql` (in the Inspection Studio folder) into the migrations folder of
-`compliq-cloudflare` (the folder named by `migrations_dir` in `wrangler.jsonc`, usually `migrations/`).
+Copy `docs/migrations/0005_analysis_status.sql` (in the Inspection Studio folder) into the migrations folder of
+`compliq-cloudflare` (the folder named by `migrations_dir` in `wrangler.jsonc`, usually `migrations/`), in the
+same change as Part B, so both go out in one deploy.
 
-- If that folder already has a `0003_…` file, give this one the next free number (e.g. `0004_analysis_status.sql`).
-  Only the order matters, not the number.
+- Keep the name `0005_analysis_status.sql`. If `0005` is taken by the time you do this, use the next free number;
+  a Studio document's number is not a reserved number. Only the order matters, not the number.
 - The file only adds a column, so it can't damage existing data:
 
 ```sql
@@ -42,12 +51,15 @@ UPDATE inspection_points SET analysis_status = 'failed' WHERE status = 'failed';
 
 ```bash
 cd compliq-cloudflare
-npx wrangler d1 migrations list compliq-db --local        # shows 0003 as not applied
+npx wrangler d1 migrations list compliq-db --local        # shows 0005_analysis_status as not applied
 npx wrangler d1 migrations apply compliq-db --local
 npx wrangler d1 execute compliq-db --local --command "SELECT analysis_status, COUNT(*) FROM inspection_points GROUP BY 1"
 ```
 
 ### 3. Apply it to the real database
+
+Only when Part B is deployed (or is being deployed in the same release). Save a restore point first:
+`npx wrangler d1 time-travel info compliq-db`.
 
 ```bash
 npx wrangler d1 migrations list compliq-db --remote
@@ -65,7 +77,7 @@ studio made before the migration have their photos counted as `analysed` here; t
 points are rewritten when they are published.
 
 Then, in the Inspection Studio: **Settings → CompliQ connection → Save and test connection**. The warning about
-migration 0003 should be gone.
+migration 0005 (shown as 0003 by older Studio versions) should be gone.
 
 ### Undo (only if needed)
 
@@ -95,6 +107,8 @@ change. Adapt the queries to how the Worker is written.
 - A `not_analysed` point has `detection_count = 0` and `max_severity = NULL`. **This doesn't mean clean.**
 - Activity events: `inspection_uploaded` (draft created), `inspection_published`, `inspection_deleted` (also used
   when a draft is discarded).
+- A discard or a delete first sets `inspections.status = 'failed'` (hidden, and no longer publishable), then removes
+  the photos, then the rows. Treat `failed` like a deleted inspection: never show it, not even to admins.
 
 ### B1. "In progress" for admins
 
@@ -152,15 +166,16 @@ FROM inspection_points WHERE inspection_id = ?1;
 
 ## Checklist
 
-- [ ] `0003_analysis_status.sql` copied into `compliq-cloudflare/migrations/` (renumbered if needed)
-- [ ] Applied locally, then `--remote`; the check query shows `analysis_status`
+- [ ] `0005_analysis_status.sql` copied into `compliq-cloudflare/migrations/`, in the same change as Part B
+- [ ] Part B deployed in the same release; only then applied locally, then `--remote`; the check query shows
+      `analysis_status`
 - [ ] Worker returns `analysis_status` for points
 - [ ] Blade map and point view show **Not analysed** (never clean)
 - [ ] Summaries and health scores count not-analysed photos separately
 - [ ] Admins see `uploading` inspections as **In progress**; viewers don't
 - [ ] Drafts are left out of stats, trends, reports and "latest inspection"
 - [ ] Nothing deletes `uploading` rows on a timer
-- [ ] Studio: Settings → Save and test connection shows no 0003 warning
+- [ ] Studio: Settings → Save and test connection shows no 0005 (or, in older Studios, 0003) warning
 - [ ] Told the ML team it's live
 
 Until the migration is on, the studio still works: fully analysed inspections publish as before, and an inspection

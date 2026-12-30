@@ -3,7 +3,7 @@ import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { type Env, type Bindings, corsHeaders, sessionToken, userFromToken, isGlobalAdmin } from "./auth";
 import { accounts } from "./accounts";
-import { admin } from "./admin";
+import { admin, cleanupDeletedFiles } from "./admin";
 import { inspections } from "./inspections";
 import { clients } from "./clients";
 import { demo } from "./demo";
@@ -119,5 +119,8 @@ export default {
     // Keep the query planner's statistics current so it picks the indexes. Separate from the clean-up above,
     // so a failure here can never undo or block it.
     try { await env.DB.exec("PRAGMA optimize"); } catch (e) { console.error("PRAGMA optimize failed:", e instanceof Error ? e.message : e); }
+    // Files of deleted organizations, a bounded number of pages per day until each folder is empty.
+    try { await cleanupDeletedFiles(env.DB, env.FILES); }
+    catch (e) { console.error("R2 clean-up failed:", e instanceof Error ? e.message : e); }
   },
 } satisfies ExportedHandler<Bindings>;

@@ -18,7 +18,8 @@
   const S = {
     ready: false, turbines: [], org: '', turbineId: null, inspections: [], inspectionId: null, data: null,
     points: new Map(), byCode: new Map(), dets: new Map(), pointId: null, classes: {}, levels: { ...CAT_FALLBACK },
-    images: new Map(), filter: 'all', showBoxes: true, loadedAt: 0
+    images: new Map(), filter: 'all', showBoxes: true, loadedAt: 0,
+    seq: { turbines: 0, turbine: 0, inspection: 0 }   // async loads: a response for an older request is ignored
   };
   const REUSE_MS = 60000;   // reopening the tab within a minute reuses the turbine list (Refresh always reloads)
 
@@ -77,9 +78,14 @@
 
   // ---------------------------------------------------------------- turbines
   async function loadTurbines(force) {
+    const seq = ++S.seq.turbines;
     let turbines = [];
     try { turbines = (await api('/turbines')).turbines || []; }
-    catch (e) { $('#insp-main').innerHTML = `<div class="panel insp-empty"><p>Could not load inspections: ${esc(e.message)}</p></div>`; return; }
+    catch (e) {
+      if (seq !== S.seq.turbines) return;
+      $('#insp-main').innerHTML = `<div class="panel insp-empty"><p>Could not load inspections: ${esc(e.message)}</p></div>`; return;
+    }
+    if (seq !== S.seq.turbines) return;   // a newer Refresh is on its way
     S.turbines = turbines;
     S.loadedAt = Date.now();
     const orgs = [...new Map(turbines.map((t) => [t.org_id, t.org_name])).entries()];
@@ -112,11 +118,19 @@
   }
 
   async function selectTurbine(id, preferInspection) {
+    const seq = ++S.seq.turbine;
+    S.seq.inspection++;   // an inspection still loading for the previous turbine is no longer wanted
     S.turbineId = id;
     renderTurbineList();
     const t = S.turbines.find((x) => x.id === id);
-    try { S.inspections = (await api(`/turbines/${encodeURIComponent(id)}/inspections`)).inspections || []; }
-    catch (e) { $('#insp-main').innerHTML = `<div class="panel insp-empty"><p>${esc(e.message)}</p></div>`; return; }
+    let inspections;
+    try { inspections = (await api(`/turbines/${encodeURIComponent(id)}/inspections`)).inspections || []; }
+    catch (e) {
+      if (seq !== S.seq.turbine) return;
+      $('#insp-main').innerHTML = `<div class="panel insp-empty"><p>${esc(e.message)}</p></div>`; return;
+    }
+    if (seq !== S.seq.turbine) return;   // another turbine was picked meanwhile
+    S.inspections = inspections;
     if (!S.inspections.length) {
       $('#insp-main').innerHTML = `<div class="panel insp-empty"><h3>${esc(t?.code || '')}</h3><p>No published inspection for this turbine yet.</p></div>`;
       return;
@@ -127,11 +141,16 @@
 
   // ---------------------------------------------------------------- inspection
   async function selectInspection(id) {
+    const seq = ++S.seq.inspection;
     S.inspectionId = id;
     $('#insp-main').innerHTML = `<div class="panel insp-empty"><p>Loading inspection…</p></div>`;
     let data;
     try { data = await api(`/inspections/${encodeURIComponent(id)}/points`); }
-    catch (e) { $('#insp-main').innerHTML = `<div class="panel insp-empty"><p>${esc(e.message)}</p></div>`; return; }
+    catch (e) {
+      if (seq !== S.seq.inspection) return;
+      $('#insp-main').innerHTML = `<div class="panel insp-empty"><p>${esc(e.message)}</p></div>`; return;
+    }
+    if (seq !== S.seq.inspection) return;   // another turbine or inspection was picked meanwhile
     S.images.forEach((u) => URL.revokeObjectURL(u));
     S.images.clear();
     S.data = data;
@@ -252,7 +271,9 @@
       headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), 'X-Requested-With': 'compliq' }, credentials: 'same-origin'
     });
     if (!res.ok) throw new Error(res.status === 404 ? 'Photo not found' : `Photo could not load (${res.status})`);
-    const url = URL.createObjectURL(await res.blob());
+    const blob = await res.blob();
+    if (S.points.get(p.id) !== p) throw new Error('Photo no longer needed');   // the inspection changed meanwhile
+    const url = URL.createObjectURL(blob);
     S.images.set(p.id, url);
     return url;
   }
@@ -322,6 +343,7 @@
       img.src = url;
       img.onload = () => { const l = $('#insp-loading'); if (l) l.remove(); };
     } catch (e) {
+      if (S.pointId !== pid) return;
       const l = $('#insp-loading');
       if (l) l.textContent = e.message;
     }
@@ -334,15 +356,20 @@
   }
 
   async function review(id, change) {
+    const data = S.data;   // the inspection the finding belongs to
+    let res;
     try {
-      const res = await api(`/detections/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(change) });
-      const d = S.data.detections.find((x) => x.id === id);
-      Object.assign(d, { class: res.detection.class, severity: res.detection.severity, review_status: res.detection.review_status });
-      toast(`Finding ${res.detection.review_status}`, 'success');
+      res = await api(`/detections/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(change) });
+    } catch (e) { toast(`Not saved: ${e.message}`, 'error'); return; }
+    const d = data?.detections.find((x) => x.id === id);
+    if (d) Object.assign(d, { class: res.detection.class, severity: res.detection.severity, review_status: res.detection.review_status });
+    toast(`Finding ${res.detection.review_status}`, 'success');
+    if (S.data !== data || !d) return;   // another inspection is open now: it was saved, nothing to redraw
+    try {
       const keep = S.pointId;
       renderMain();
       selectPoint(keep);
-    } catch (e) { toast(`Not saved: ${e.message}`, 'error'); }
+    } catch (e) { console.error('Could not redraw after the review:', e); }
   }
 
   // ---------------------------------------------------------------- health index
@@ -387,6 +414,9 @@
   // ---------------------------------------------------------------- fleet merge
   // The turbine's client and whether it has a report cover photo (set by REUDE in the admin console, Fleet tab).
   const clientFields = (t) => ({ clientId: t.client_id || null, clientName: t.client_name || '', hasCover: !!t.has_cover });
+  // An empty fleet value: missing, '', the '—' placeholder, 0, no blade serials, or the 0,0 "unknown" position.
+  const blankField = (v) => v == null || v === '' || v === '—' || v === 0 || (Array.isArray(v) && !v.some((x) => String(x ?? '').trim()))
+    || (typeof v === 'object' && !Array.isArray(v) && 'lat' in v && !Number(v.lat) && !Number(v.lng));
 
   /**
    * Turbines the ML engineer added in Inspection Studio live in D1. Add the ones missing from this organization's
@@ -404,6 +434,7 @@
     early = { route, all, job: api(route) };
     early.job.catch(() => {});   // a failure is handled where the answer is used
   }
+  const failedJobs = new WeakSet();   // shared requests whose failure was already shown
   function turbinesFor(scope) {
     const route = turbinesRoute(scope);
     if (early?.all && scope?.orgId) return early.job;
@@ -415,7 +446,18 @@
     if (!db || !Array.isArray(db.turbines) || !window.CompliQApi?.hasSession()) return 0;
     let turbines = [];
     // scope = { orgId, orgName }: the global admin viewing another organization on the dashboard.
-    try { turbines = (await turbinesFor(scope)).turbines || []; } catch (_) { return 0; }
+    const job = turbinesFor(scope);
+    try { turbines = (await job).turbines || []; }
+    catch (e) {
+      // not the same as "no inspection turbines": the health and findings on screen may be out of date.
+      // The shared 'All organizations' request is one failure, not one per organization: one toast, no org name.
+      const shared = early?.all && early.job === job;
+      if (shared && failedJobs.has(job)) return 0;
+      if (shared) failedJobs.add(job);
+      const where = !shared && scope?.orgName ? ` for ${scope.orgName}` : '';
+      toast(`Could not load the latest inspection results${where}: ${e?.message || 'unknown error'}`, 'error');
+      return 0;
+    }
     const u = user() || {};
     const mine = scope?.orgId
       ? turbines.filter((t) => String(t.org_id) === String(scope.orgId))
@@ -426,8 +468,9 @@
       const status = t.worst_cat >= 4 ? 'critical' : t.worst_cat >= 3 ? 'warning' : 'normal';
       const latest = t.latest_inspection_date ? day(t.latest_inspection_date) : null;
       if (existing) {
-        Object.assign(existing, {
-          dbId: t.id, latestInspectionId: t.latest_inspection_id || null,
+        // Descriptive fields: D1's value when it has one; a blank, 0 or missing value in D1 never replaces what the
+        // fleet record already holds (it may have been entered by hand on the dashboard).
+        const described = {
           name: t.name || t.code, site: t.site || '—', state: t.state || '',
           gps: { lat: Number(t.latitude) || 0, lng: Number(t.longitude) || 0 },
           location: [t.site, t.state].filter(Boolean).join(', ') || '—',
@@ -435,10 +478,16 @@
           rotorDia: Number(t.rotor_diameter_m) || (t.blade_length_m ? Math.round(2 * t.blade_length_m) : 0),
           bladeLength: Number(t.blade_length_m) || null, hubHeight: Number(t.hub_height_m) || 0,
           power: Number(t.rated_power_mw) || 0, commYear: t.commissioned_year || '',
-          blades: t.blade_serials || [], lastInspection: latest || '—', anomalies: t.defects || 0,
+          blades: t.blade_serials || [], campaign: '—'
+        };
+        Object.entries(described).forEach(([k, v]) => { if (!blankField(v) || blankField(existing[k])) existing[k] = v; });
+        // What the latest published inspection says always comes from D1.
+        Object.assign(existing, {
+          dbId: t.id, latestInspectionId: t.latest_inspection_id || null,
+          lastInspection: latest || '—', anomalies: t.defects || 0,
           status, health: turbineHealth(t), healthBasis: healthBasis(t),
           inspCoverage: t.latest_image_count ? Math.round(100 * Math.min(t.latest_image_count, 240) / 240) : 0,
-          campaign: '—', source: 'inspection-studio', ...clientFields(t),
+          source: 'inspection-studio', ...clientFields(t),
           // no published inspection yet: health is unknown (left out of the Fleet Health Index)
           notInspected: !t.latest_inspection_id
         });

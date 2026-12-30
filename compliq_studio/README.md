@@ -72,9 +72,10 @@ buttons, or **All / None / Invert**. The bar shows how many photos need the mode
 - A photo that was analysed and is then left out loses its findings from the package, but they are kept on this
   laptop: selecting it again takes them back without running the model.
 - The selection is saved in `_qa/selection.json` (the photos left out).
-- Publishing an inspection with not-analysed photos needs migration `0003_analysis_status.sql` on the CompliQ
-  database and the matching dashboard change: see **`docs/CLOUDFLARE_CHANGES.md`**. Until then such an inspection
-  stays a draft; fully analysed inspections publish as before.
+- Publishing an inspection with not-analysed photos needs migration `0005_analysis_status.sql` (formerly
+  `0003_analysis_status.sql`) on the CompliQ database, applied together with the matching dashboard change: see
+  **`docs/CLOUDFLARE_CHANGES.md`**. Until then such an inspection stays a draft; fully analysed inspections publish
+  as before.
 **Discard draft…** on the Package page removes an unpublished draft's rows and images from CompliQ (the turbine
 and the files on this laptop stay). **Run without uploading** is the old way: run first, publish everything at
 the end; use it offline or with sample data.

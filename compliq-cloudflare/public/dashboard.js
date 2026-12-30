@@ -594,12 +594,22 @@ async function loadOrgTurbineInspection(turbine) {
   return job;
 }
 
-/** Put one turbine's inspection into BLADE_FINDINGS / STATION_BOXES (the stores the Asset and Report screens read). */
+/** True when the turbine has a published inspection that should have loaded but did not (a failed request). */
+function orgInspectionFailed(turbine, data) {
+  return !data && !!turbine?.latestInspectionId && !!window.CompliQApi?.hasSession();
+}
+
+/**
+ * Put one turbine's inspection into BLADE_FINDINGS / STATION_BOXES (the stores the Asset and Report screens read).
+ * A failed load is not "no findings": the stores keep what they had, the turbine is not marked active, and the
+ * next selection or report tries again.
+ */
 async function activateOrgTurbine(id) {
   const turbine = orgTurbineById(id);
   const ticket = ++ORG_INSP.ticket;
   const data = turbine ? await loadOrgTurbineInspection(turbine) : null;
   if (ticket !== ORG_INSP.ticket) return data;   // a newer selection won
+  if (orgInspectionFailed(turbine, data)) return null;
   ORG_INSP.activeId = turbine ? String(turbine.id) : null;
   BLADE_FINDINGS.rows = data?.rows || [];
   BLADE_FINDINGS.ready = true;
@@ -614,8 +624,30 @@ function whenOrgTurbineActive(id, render) {
   const turbine = orgTurbineById(id);
   const key = turbine ? String(turbine.id) : null;
   if (!key || ORG_INSP.activeId === key) return true;
-  activateOrgTurbine(key).then(() => { if (ORG_INSP.activeId === key) render(); });
+  const ticket = ORG_INSP.ticket + 1;   // the ticket activateOrgTurbine takes below
+  activateOrgTurbine(key).then(() => {
+    if (ORG_INSP.activeId === key) render();
+    else if (ticket === ORG_INSP.ticket && orgInspectionFailed(turbine, null)) {
+      revertToActiveOrgTurbine(key);
+      showToast(`Could not load the inspection for ${turbine.assetId || 'this turbine'}. Try again.`, 'error');
+    }
+  });
   return false;
+}
+
+/**
+ * After `failedKey` failed to load, the panels still show the active turbine: point the selection and the
+ * pickers back at it, so the screen never shows one turbine's results under another turbine's name.
+ */
+function revertToActiveOrgTurbine(failedKey) {
+  const active = ORG_INSP.activeId ? orgTurbineById(ORG_INSP.activeId) : null;
+  if (!active) return;
+  if (String(orgTurbineById(STATE.selectedTurbineId)?.id ?? '') === failedKey) STATE.selectedTurbineId = active.id;
+  const assetSel = document.getElementById('turbine-selector');
+  if (assetSel && assetSel.value === failedKey) assetSel.value = String(active.id);
+  const reportSel = document.getElementById('report-turbine');
+  if (reportSel && reportSel.value === failedKey
+      && [...reportSel.options].some(o => o.value === String(active.id))) reportSel.value = String(active.id);
 }
 
 /** The turbine whose findings the current screen shows. */
@@ -716,6 +748,7 @@ async function loadOrgAnalytics(db) {
     }).filter(Boolean);
   } catch (err) {
     console.error('Could not load inspection analytics:', err?.message || err);
+    showToast('Could not load the inspection findings for Analytics. Reload the page to try again.', 'error');
   }
 }
 
