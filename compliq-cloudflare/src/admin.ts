@@ -233,8 +233,9 @@ admin.post("/organizations", requireGlobalAdmin, async (c) => {
 });
 
 // Create the organization, or repair it by adding its missing operator. (Solar admin route kept from the old server.)
-// Only the global administrator may repair an organization that already exists: otherwise a solar administrator
-// could type any customer's name and receive the password of a new Fleet Operator account inside that organization.
+// A solar administrator can no longer repair an organization that already exists (only a global administrator who
+// also passes the solar check can): otherwise a solar administrator could type any customer's name and receive the
+// password of a new Fleet Operator account inside that organization.
 admin.post("/solar/organizations", requireSolarAdmin, async (c) => {
   const db = c.env.DB;
   const name = str((await readJson(c)).name, 120);
