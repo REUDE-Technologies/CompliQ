@@ -28,8 +28,8 @@ from ..detector import DEMO_MODEL, MODE_LABELS
 from ..package import build_package, component_codes, effective_status, kept_detections
 from ..pipeline import RunError, RunRequest, describe_model, run_inspection
 from ..tiling import TileParams
-from ..review import (apply_action, approve_package, bulk_approve, point_view, revoke_approval,
-                      summary as review_summary)
+from ..review import (apply_action, approve_package, bulk_approve, flush_redraws, point_view, revoke_approval,
+                      summary as review_summary, wait_for_redraws)
 from ..sample import SAMPLE_CAMERA, make_sample
 from ..scanner import scan_input
 from ..scheme import all_blade_codes, parse_blade_code, parse_component_code
@@ -504,7 +504,7 @@ def create_app(root: str | os.PathLike | None = None) -> FastAPI:
             return {**result, "ingest": res}
 
         label = f"Upload {code} {(ireq.inspection_date or '')[:10]}" + (" and run the model" if run_after else "")
-        return jobs.start("ingest", label, work, key)
+        return jobs.start("ingest", label, work, key, meta={"run_after": run_after})
 
     @app.post("/api/inspections/{key}/run")
     def run_existing(key: str, body: dict = Body(default={})) -> dict[str, Any]:
@@ -654,6 +654,16 @@ def create_app(root: str | os.PathLike | None = None) -> FastAPI:
             raise HTTPException(404, "Inspection not found") from None
         if not (parse_blade_code(code) or parse_component_code(code)):
             raise HTTPException(404, "Unknown position code")
+        if kind not in ("webp", "thumb"):     # annotated copy: a review edit may still be redrawing it
+            snap = jobs.snapshot()
+            busy = (snap and snap["state"] == "running" and snap.get("workspace") == key
+                    and (snap["kind"] == "run" or (snap["kind"] == "ingest" and snap.get("run_after"))))
+            try:                              # a running model run may be drawing the photos: only wait, never redraw
+                error = wait_for_redraws(ws, code) if busy else flush_redraws(ws, cfg(), code)
+            except TimeoutError as e:
+                raise HTTPException(503, f"{e}; try again in a moment") from None
+            if error:
+                raise HTTPException(500, f"The annotated copy could not be redrawn after the last edit: {error}")
         if kind in ("thumb", "athumb"):        # small copies: photo-selection grid, findings on the run screen
             annotated = kind == "athumb"
             src = (ws.annotated_dir / f"{code}.jpg") if annotated else (ws.webp_dir / f"{code}.webp")
@@ -831,6 +841,11 @@ def create_app(root: str | os.PathLike | None = None) -> FastAPI:
     def open_folder(key: str, body: dict = Body(...)) -> dict[str, Any]:
         ws = ws_or_404(key)
         target = ws.qa_dir if body.get("which") == "qa" else ws.package_dir
+        if target == ws.qa_dir:               # annotated copies still being redrawn after review edits land first
+            try:
+                wait_for_redraws(ws, timeout=30)
+            except TimeoutError:
+                pass
         try:
             if sys.platform.startswith("win"):
                 os.startfile(str(target))  # type: ignore[attr-defined]

@@ -7,6 +7,7 @@ Nothing else ever goes in the package folder; QA files stay in the sibling *_qa 
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 from pathlib import Path
@@ -16,10 +17,13 @@ from .config import Config
 from .imaging import sha256_file
 from .scheme import COMPONENTS, COMPONENT_NAMES, all_blade_codes, distance_m, parse_blade_code, zone_for
 from .selection import NOT_ANALYSED, analysis_status
-from .workspace import Workspace, write_json_atomic
+from .workspace import Workspace, read_json, write_json_atomic
 
 DETECTION_FIELDS = ("detection_id", "class", "confidence", "bbox", "length_mm", "width_mm",
                     "severity_suggested", "severity_reason")
+# QA file (package_state.json) recording what the last package build was made from, and whether a review change
+# is waiting for its rebuild ("stale"): see begin_package_change and update_package.
+STATE = "package_state"
 
 
 def model_label(model: dict | None) -> str | None:
@@ -129,11 +133,30 @@ def component_codes(run_items: dict) -> dict[str, list[str]]:
     return {c: sorted(v) for c, v in out.items()}
 
 
-def build_documents(ws: Workspace, cfg: Config) -> tuple[dict, dict, list[str]]:
+def _file_sha(path: Path) -> str | None:
+    try:
+        return sha256_file(path)
+    except FileNotFoundError:
+        return None
+
+
+def _read_inputs(ws: Workspace) -> dict[str, Any]:
+    """The QA files a package is made from, read once. run.json and ingest.json are also kept by SHA-256: only a run
+    or an upload rewrites the WebPs the package images are copied from, and each rewrites one of these files."""
+    try:
+        raw = ws.qa_file("run").read_bytes()
+        run, run_sha = json.loads(raw), hashlib.sha256(raw).hexdigest()
+    except FileNotFoundError:
+        run, run_sha = None, None
+    return {"inspection": ws.read("inspection"), "run": run or {"items": {}},
+            "review_points": (ws.read("review") or {}).get("points", {}),
+            "run_sha256": run_sha, "ingest_sha256": _file_sha(ws.qa_file("ingest"))}
+
+
+def build_documents(ws: Workspace, cfg: Config, inputs: dict[str, Any] | None = None) -> tuple[dict, dict, list[str]]:
     """Returns (manifest without 'files', points document, list of image codes to ship)."""
-    insp = ws.read("inspection")
-    run = ws.read("run") or {"items": {}}
-    review = (ws.read("review") or {}).get("points", {})
+    inputs = inputs or _read_inputs(ws)
+    insp, run, review = inputs["inspection"], inputs["run"], inputs["review_points"]
     schema = str(insp.get("schema_version", "1.1"))
     items = run.get("items", {})
     length = insp.get("blade_length_m")
@@ -197,45 +220,113 @@ def _sync_images(ws: Workspace, ship: list[str]) -> None:
             else:
                 f.unlink()
     for name in sorted(wanted):
-        src, dst = ws.webp_dir / name, ws.images_dir / name
-        if not src.exists():
-            raise FileNotFoundError(f"missing WebP for {name[:-5]} in {ws.webp_dir}; re-run the inspection")
-        s = src.stat()
-        if dst.exists():
-            d = dst.stat()
-            if d.st_size == s.st_size and int(d.st_mtime) == int(s.st_mtime):
-                continue
-        shutil.copy2(src, dst)
+        _copy_webp(ws, name)
+
+
+def _copy_webp(ws: Workspace, name: str) -> None:
+    src, dst = ws.webp_dir / name, ws.images_dir / name
+    if not src.exists():
+        raise FileNotFoundError(f"missing WebP for {name[:-5]} in {ws.webp_dir}; re-run the inspection")
+    s = src.stat()
+    if dst.exists():
+        d = dst.stat()
+        if d.st_size == s.st_size and int(d.st_mtime) == int(s.st_mtime):
+            return
+    shutil.copy2(src, dst)
+
+
+def _image_entry(ws: Workspace, code: str, run_items: dict) -> dict[str, Any]:
+    f = ws.images_dir / f"{code}.webp"
+    cached = run_items.get(code, {})
+    same = cached.get("image_bytes") == f.stat().st_size and cached.get("image_sha256")
+    return {"path": f"images/{code}.webp", "bytes": f.stat().st_size,
+            "sha256": cached["image_sha256"] if same else sha256_file(f)}
 
 
 def build_package(ws: Workspace, cfg: Config) -> dict[str, Any]:
     """Writes the package folder so it holds exactly manifest.json, points.json and images/."""
-    manifest, doc, ship = build_documents(ws, cfg)
-    ws.package_dir.mkdir(parents=True, exist_ok=True)
-    for extra in ws.package_dir.iterdir():  # nothing but the three things
-        if extra.name in ("manifest.json", "points.json", "images"):
-            continue
-        if extra.is_dir():
-            shutil.rmtree(extra)
-        else:
-            extra.unlink()
-    _sync_images(ws, ship)
+    with ws.lock:                              # one package writer at a time, and never halfway through a review edit
+        inputs = _read_inputs(ws)
+        manifest, doc, ship = build_documents(ws, cfg, inputs)
+        ws.package_dir.mkdir(parents=True, exist_ok=True)
+        for extra in ws.package_dir.iterdir():  # nothing but the three things
+            if extra.name in ("manifest.json", "points.json", "images"):
+                continue
+            if extra.is_dir():
+                shutil.rmtree(extra)
+            else:
+                extra.unlink()
+        _sync_images(ws, ship)
+        return _write_package(ws, inputs, manifest, doc, ship, {})
+
+
+def update_package(ws: Workspace, cfg: Config, base: dict | None) -> dict[str, Any]:
+    """After a review edit: writes the same package as build_package, byte for byte, without checking every image
+    again. manifest.json and points.json are made from all the QA files as usual (that part is quick); only the images
+    that came into or went out of the package are copied or deleted, and every other image keeps its manifest entry
+    from the last build. base is the package_state.json of that build, as begin_package_change returned it. Anything
+    that could make those entries wrong (the build did not finish, a run or an upload since, the package folder
+    changed) means a full build_package instead."""
+    with ws.lock:
+        inputs = _read_inputs(ws)
+        manifest_path = ws.package_dir / "manifest.json"
+        if (not base or base.get("stale") or not base.get("manifest_sha256")
+                or base.get("run_sha256") != inputs["run_sha256"]
+                or base.get("ingest_sha256") != inputs["ingest_sha256"]
+                or _file_sha(manifest_path) != base["manifest_sha256"]):
+            return build_package(ws, cfg)
+        last = {f["path"]: f for f in (read_json(manifest_path) or {}).get("files", [])
+                if f["path"].startswith("images/")}
+        manifest, doc, ship = build_documents(ws, cfg, inputs)
+        wanted = {f"images/{c}.webp" for c in ship}
+        for path in sorted(set(last) - wanted):            # e.g. a photo marked unusable
+            (ws.package_dir / path).unlink(missing_ok=True)
+        ws.images_dir.mkdir(parents=True, exist_ok=True)
+        for path in sorted(wanted - set(last)):            # e.g. a photo restored
+            _copy_webp(ws, path[len("images/"):])
+        return _write_package(ws, inputs, manifest, doc, ship, {p: f for p, f in last.items() if p in wanted})
+
+
+def _write_package(ws: Workspace, inputs: dict[str, Any], manifest: dict, doc: dict, ship: list[str],
+                   known: dict[str, dict]) -> dict[str, Any]:
+    """points.json, manifest.json (known: image entries kept from the last build), the QA note and package_state."""
     points_path = ws.package_dir / "points.json"
     write_json_atomic(points_path, doc)
-    run_items = (ws.read("run") or {}).get("items", {})
+    run_items = inputs["run"].get("items", {})
     files = [{"path": "points.json", "bytes": points_path.stat().st_size, "sha256": sha256_file(points_path)}]
     for code in sorted(ship, key=_ship_order):
-        f = ws.images_dir / f"{code}.webp"
-        cached = run_items.get(code, {})
-        same = cached.get("image_bytes") == f.stat().st_size and cached.get("image_sha256")
-        files.append({"path": f"images/{code}.webp", "bytes": f.stat().st_size,
-                      "sha256": cached["image_sha256"] if same else sha256_file(f)})
+        files.append(known.get(f"images/{code}.webp") or _image_entry(ws, code, run_items))
     manifest["files"] = files
     write_json_atomic(ws.package_dir / "manifest.json", manifest)
-    _write_qa_note(ws, manifest, doc)
+    _write_qa_note(ws, manifest, doc, inputs["review_points"])
+    fingerprint = sha256_file(ws.package_dir / "manifest.json")
+    ws.write(STATE, {"stale": False, "manifest_sha256": fingerprint, "run_sha256": inputs["run_sha256"],
+                     "ingest_sha256": inputs["ingest_sha256"]})
     return {"status": manifest["status"], "image_count": manifest["image_count"],
             "detection_count": manifest["detection_count"], "schema_version": manifest["schema_version"],
-            "manifest_sha256": sha256_file(ws.package_dir / "manifest.json")}
+            "manifest_sha256": fingerprint}
+
+
+def begin_package_change(ws: Workspace) -> dict | None:
+    """Call holding ws.lock before saving a review change that alters the package. Marks the package stale until
+    update_package or build_package has rebuilt it, so a rebuild that fails (or an app closed halfway) never leaves
+    an approvable package that misses the change. Returns the last build's record for update_package."""
+    state = ws.read(STATE)
+    ws.write(STATE, {**(state or {}), "stale": True})
+    return state
+
+
+def package_stale(ws: Workspace) -> bool:
+    """True while a saved review change is not in the package yet (its rebuild has not finished or failed)."""
+    return bool((ws.read(STATE) or {}).get("stale"))
+
+
+def forget_package_base(ws: Workspace) -> None:
+    """A run is about to rewrite WebPs: the next review edit rebuilds the whole package (a stale mark stays)."""
+    with ws.lock:
+        state = ws.read(STATE)
+        if state:
+            ws.write(STATE, {"stale": bool(state.get("stale"))})
 
 
 _BLADE_ORDER = {c: i for i, c in enumerate(all_blade_codes())}
@@ -254,7 +345,7 @@ def package_fingerprint(ws: Workspace) -> str | None:
     return sha256_file(p) if p.exists() else None
 
 
-def _write_qa_note(ws: Workspace, manifest: dict, doc: dict) -> None:
+def _write_qa_note(ws: Workspace, manifest: dict, doc: dict, review: dict) -> None:
     lines = [f"# QA note — {manifest['turbine_code']} {manifest['inspection_date']}", "",
              f"- Inspection ID: `{manifest['inspection_id']}`",
              f"- Model: {manifest['model_name']} {manifest['model_version']}",
@@ -270,7 +361,6 @@ def _write_qa_note(ws: Workspace, manifest: dict, doc: dict) -> None:
         lines += [f"| {p['position_code']} | {p['status']} | {p['reason']} |" for p in gaps]
     else:
         lines.append("None — every point has an image.")
-    review = (ws.read("review") or {}).get("points", {})
     removed = [(code, d) for code, rp in review.items() for d in (rp.get("removed") or {}).values()]
     lines += ["", "## Boxes removed in review (kept here for retraining)", ""]
     if removed:
@@ -285,5 +375,6 @@ def compact_points_json(pkg_dir: Path) -> dict:
     return json.loads((Path(pkg_dir) / "points.json").read_text(encoding="utf-8"))
 
 
-__all__ = ["build_package", "build_documents", "package_fingerprint", "kept_detections", "effective_status",
-           "component_codes", "compact_points_json"]
+__all__ = ["build_package", "update_package", "begin_package_change", "package_stale", "forget_package_base",
+           "build_documents", "package_fingerprint", "kept_detections", "effective_status", "component_codes",
+           "compact_points_json"]

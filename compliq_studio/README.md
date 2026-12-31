@@ -130,8 +130,9 @@ starts where Settings → *Default mode* says (Whole photo unless you change it)
   order: **cross-tile duplicates** (same class, other tile, IoU ≥ 0.50), the **Coating conflict** (a Coating &
   Gelcoat box with IoU ≥ 0.45 against a Cracks or Leading Edge Erosion box is dropped) and the **chain merge**
   (same-class boxes that overlap or are ≤ 16 px apart become one box, unless that would newly cover more than
-  25 % of another class's box). Every removed or merged box is kept in `run.json` with its reason. Review shows
-  each photo's counts and marks a box *joined from N pieces*; its size, and so its CAT, covers all the pieces.
+  25 % of another class's box). Every removed or merged box is kept in `tiling/<code>.json` with its reason
+  (`run.json` keeps the counts). Review shows each photo's counts and marks a box *joined from N pieces*; its
+  size, and so its CAT, covers all the pieces.
   The values are in Settings → *Tiles 640* and `config/settings.yaml` → `tiles640` (names as in the spec's
   `pipeline_params.json`). The spec's DINOv2 filter is not included, because the spec does not define it.
   **Check** shows the size the model was trained at, whether NMS runs inside a tile, and the tiles per photo.
@@ -151,7 +152,12 @@ For every photo, the app does the following (ML spec steps 6–10):
 5. Saves a **clean WebP** (longest edge 1,600 px, quality 80, under 2 MB) and an **annotated JPEG** for QA.
 
 Then it writes and validates the package. If you run again later, photos that haven't changed reuse their
-earlier results, and the inspection keeps its `inspection_id`.
+earlier results, and the inspection keeps its `inspection_id`. What the model returned for each photo is kept
+in `raw_detections/` (before the class thresholds), so a change to a class threshold, a severity rule, the
+class map, the camera values or the Tiles 640 clean-up is applied without running the model again; WebPs are
+made again only when an export setting changes. The model runs again when the photo, the model, its settings
+or the mode change, or when the lowest class threshold goes down (Whole photo asks the model for boxes down to
+that value).
 
 ## 3 · Review and approve
 
@@ -235,7 +241,7 @@ output/
   WTG-001_2026-11-04/          the package (what gets published)
     manifest.json  points.json  images/B1-SS-01.webp …
   WTG-001_2026-11-04_qa/       stays on your machine
-    annotated/  webp/  run.json  review.json  validation.json  upload.json  qa_note.md  run_log.txt
+    annotated/  webp/  raw_detections/  tiling/  run.json  review.json  validation.json  upload.json  qa_note.md  run_log.txt
 ```
 
 **Package format** (Settings, or per inspection on the Package screen):

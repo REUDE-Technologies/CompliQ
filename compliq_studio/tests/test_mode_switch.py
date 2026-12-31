@@ -64,7 +64,9 @@ def test_switching_modes_reruns_the_photos_and_records_the_clean_up(cfg, sample_
     # one padded tile (the sample photos are 480 x 360); Coating under the crack dropped; the 0.27 erosion box
     # passes the tile confidence (0.25) but not the class threshold (0.30), which applies in Tiles 640 too
     assert it["tiling"]["tiles"] == 1 and it["tiling"]["removed"] == {"duplicate": 0, "class_conflict": 1, "merged": 0}
-    assert it["tiling"]["suppressed"][0]["reason"] == "class_conflict"
+    assert "suppressed" not in it["tiling"]                    # kept out of run.json, in tiling/<code>.json
+    removed = json.loads((ws.qa_dir / it["tiling"]["suppressed_file"]).read_text())["suppressed"]
+    assert removed[0]["reason"] == "class_conflict"
     assert it["dropped"]["tiles"] == {"tiles": 1, "raw": 3, "kept": 2, "duplicate": 0, "class_conflict": 1, "merged": 0}
     assert sorted((d["class"], d["confidence"]) for d in it["detections"]) == [("crack", 0.6)]
     manifest = json.loads((ws.package_dir / "manifest.json").read_text())
@@ -74,6 +76,7 @@ def test_switching_modes_reruns_the_photos_and_records_the_clean_up(cfg, sample_
 
     back = run_inspection(demo_request(sample_dir), cfg)                        # and back to Whole photo
     assert back["processed"] == 258 and "tiling" not in ws.read("run")["items"]["B1-SS-01"]
+    assert not list(ws.tiling_dir.glob("*.json"))             # no result points at a removed-box list any more
     assert json.loads((ws.package_dir / "manifest.json").read_text())["model_name"] == "demo-sample-truth"
 
 
