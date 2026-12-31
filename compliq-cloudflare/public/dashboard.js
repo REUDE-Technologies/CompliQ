@@ -120,6 +120,30 @@ function orgScopedKey(key) {
   return isPlatformOrg() ? key : `${key}:${currentOrgKey() || 'unknown'}`;
 }
 
+// Parsed localStorage values that renders read once per finding row (anomaly boxes, defect overrides, report columns).
+// Each key is parsed once and kept until it changes: writes go through writeStoredJson() and other tabs' writes arrive
+// as 'storage' events. The cached value is shared, so a caller that changes it copies it first.
+const STORED_JSON = new Map();
+
+function readStoredJson(key) {
+  if (!STORED_JSON.has(key)) {
+    let value = null;
+    try { value = JSON.parse(localStorage.getItem(key) || 'null'); } catch (_) { value = null; }
+    STORED_JSON.set(key, value);
+  }
+  return STORED_JSON.get(key);
+}
+
+function writeStoredJson(key, value) {
+  STORED_JSON.delete(key);   // dropped first: if the write fails the next read sees what is really stored
+  localStorage.setItem(key, JSON.stringify(value));
+}
+
+window.addEventListener('storage', (event) => {
+  if (event.key == null) STORED_JSON.clear();
+  else STORED_JSON.delete(event.key);
+});
+
 function avatarStoreKey(email) {
   return 'compliq_avatar:' + String(email || '').trim().toLowerCase();
 }
@@ -1942,13 +1966,13 @@ function applyOverviewSeverityTheme(cat) {
   if (box) paintOverviewBox(box);
 }
 
+/** Shared, read-only: copy it before changing it (see readStoredJson). */
 function anomalyBoxes() {
-  try { return JSON.parse(localStorage.getItem(orgScopedKey(ANOMALY_BOX_KEY)) || '{}'); }
-  catch { return {}; }
+  return readStoredJson(orgScopedKey(ANOMALY_BOX_KEY)) || {};
 }
 
 function pruneEmptyAnomalyDrafts(exceptId) {
-  const map = anomalyBoxes();
+  const map = { ...anomalyBoxes() };
   let changed = false;
   Object.keys(map).forEach(key => {
     if (!String(key).startsWith('custom-') || key === exceptId) return;
@@ -1964,7 +1988,7 @@ function pruneEmptyAnomalyDrafts(exceptId) {
 }
 
 function writeAnomalyBoxes(map) {
-  localStorage.setItem(orgScopedKey(ANOMALY_BOX_KEY), JSON.stringify(map));
+  writeStoredJson(orgScopedKey(ANOMALY_BOX_KEY), map);
 }
 
 function defectFamily(row) {
@@ -2131,38 +2155,53 @@ function bladeDutyDots(blade, rot) {
 }
 
 let TURBINE_3D = null;
+// The rotor model, loaded and split into its parts once per page. Each visit to the 3D view draws it with a renderer of
+// its own, freed again when the view closes.
+let TURBINE_MODEL = null;
 
 function stopTurbine3D() {
   if (!TURBINE_3D) return;
   cancelAnimationFrame(TURBINE_3D.frame);
   try { TURBINE_3D.ro?.disconnect(); } catch (_) {}
-  try { TURBINE_3D.renderer?.dispose(); } catch (_) {}
+  releaseTurbineRenderer(TURBINE_3D.renderer, TURBINE_3D.scene);
   TURBINE_3D = null;
 }
 
-async function mountTurbine3D(host, turbine, onPick) {
-  if (!host) return;
-  stopTurbine3D();
-  const epoch = STATE.assetEpoch;
-  let THREE;
-  let GLTFLoader;
+/**
+ * Frees what a renderer put on the GPU for the shared model (the model itself is kept for the next visit), then its
+ * WebGL context, so opening the view again and again does not pile up contexts. The context is dropped once its canvas
+ * is off screen: until the view is replaced the last frame stays as it was.
+ */
+function releaseTurbineRenderer(renderer, scene) {
+  if (!renderer) return;
   try {
-    THREE = await import('three');
-    ({ GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js'));
-  } catch (err) {
-    console.warn('3D rotor unavailable', err);
-    host.textContent = '3D view unavailable';
-    return;
-  }
-  if (!host.isConnected || epoch !== STATE.assetEpoch || STATE.activeTab !== 'asset') return;
+    scene?.traverse(obj => {
+      obj.geometry?.dispose();
+      (Array.isArray(obj.material) ? obj.material : [obj.material]).forEach(mat => mat?.dispose());
+    });
+  } catch (_) {}
+  try { renderer.dispose(); } catch (_) {}
+  const canvas = renderer.domElement;
+  const loseContext = () => {
+    if (canvas.isConnected && canvas.getClientRects().length) { setTimeout(loseContext, 500); return; }
+    try { renderer.forceContextLoss(); } catch (_) {}
+  };
+  loseContext();
+}
 
+function loadTurbineModel(THREE, GLTFLoader) {
+  if (!TURBINE_MODEL) {
+    TURBINE_MODEL = buildTurbineModel(THREE, GLTFLoader);
+    TURBINE_MODEL.catch(() => { TURBINE_MODEL = null; });   // a failed load is tried again on the next visit
+  }
+  return TURBINE_MODEL;
+}
+
+/** Loads the turbine model and splits it into pickable parts. Nothing here depends on the turbine on screen. */
+async function buildTurbineModel(THREE, GLTFLoader) {
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0xffffff);
   const camera = new THREE.PerspectiveCamera(32, 1, 0.1, 200);
-  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-  renderer.outputColorSpace = THREE.SRGBColorSpace;
-  host.replaceChildren(renderer.domElement);
 
   scene.add(new THREE.AmbientLight(0xffffff, 0.9));
   const key = new THREE.DirectionalLight(0xffffff, 1.45);
@@ -2279,7 +2318,6 @@ async function mountTurbine3D(host, turbine, onPick) {
 
   try {
     const gltf = await new GLTFLoader().loadAsync('models/wind-turbine.glb');
-    if (!host.isConnected || epoch !== STATE.assetEpoch) return;
     const model = gltf.scene;
     const box = new THREE.Box3().setFromObject(model);
     const size = box.getSize(new THREE.Vector3());
@@ -2308,7 +2346,7 @@ async function mountTurbine3D(host, turbine, onPick) {
       const rest = blades.slice(1).sort((a, b) => a.userData.ang - b.userData.ang);
       [['A', down], ['B', rest[0]], ['C', rest[1]]].forEach(([letter, mesh]) => {
         if (!mesh) return;
-        tagMesh(mesh, 'blade-' + letter, bladeDisplayName(letter, turbine));
+        tagMesh(mesh, 'blade-' + letter, '');   // named on each visit, after the turbine's blade serials
         const pos = mesh.geometry.attributes.position;
         let best = 0;
         let bestR = -1;
@@ -2318,11 +2356,7 @@ async function mountTurbine3D(host, turbine, onPick) {
         }
         const localTip = new THREE.Vector3(pos.getX(best), pos.getY(best), pos.getZ(best));
         localTip.multiplyScalar(1.06);
-        const el = document.createElement('div');
-        el.className = 'blade-tip-label';
-        el.textContent = bladeDisplayName(letter, turbine);
-        host.appendChild(el);
-        bladeLabels.push({ mesh, localTip, el });
+        bladeLabels.push({ mesh, localTip, letter });
       });
       if (red) {
         const redSize = new THREE.Box3().setFromObject(red).getSize(new THREE.Vector3());
@@ -2772,12 +2806,69 @@ async function mountTurbine3D(host, turbine, onPick) {
     camera.lookAt(0, 0, 0);
     camera.updateProjectionMatrix();
     camera.userData.base = camera.position.clone();
-    camera.userData.zoom = 0.9;
   } catch (err) {
     console.warn('Wind turbine model failed to load', err);
-    host.textContent = '3D model failed to load';
+    throw err;
+  }
+
+  const baseEmissive = new Map();   // hover paints these; each visit starts from the model's own colours
+  pickables.forEach(mesh => {
+    (Array.isArray(mesh.material) ? mesh.material : [mesh.material]).forEach(mat => {
+      if (mat?.emissive) baseEmissive.set(mat, mat.emissive.getHex());
+    });
+  });
+  return { scene, camera, pivot, pickables, nacellePieces, bladeLabels, baseEmissive };
+}
+
+async function mountTurbine3D(host, turbine, onPick) {
+  if (!host) return;
+  stopTurbine3D();
+  const epoch = STATE.assetEpoch;
+  let THREE;
+  let GLTFLoader;
+  try {
+    THREE = await import('three');
+    ({ GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js'));
+  } catch (err) {
+    console.warn('3D rotor unavailable', err);
+    host.textContent = '3D view unavailable';
     return;
   }
+  if (!host.isConnected || epoch !== STATE.assetEpoch || STATE.activeTab !== 'asset') return;
+
+  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  host.replaceChildren(renderer.domElement);
+
+  let built;
+  try {
+    built = await loadTurbineModel(THREE, GLTFLoader);
+  } catch (_) {
+    host.textContent = '3D model failed to load';
+    releaseTurbineRenderer(renderer);
+    return;
+  }
+  if (!host.isConnected || epoch !== STATE.assetEpoch) {
+    releaseTurbineRenderer(renderer);
+    return;
+  }
+  stopTurbine3D();   // a visit that finished meanwhile hands the shared model over
+  const { scene, camera, pivot, pickables, nacellePieces } = built;
+  pivot.rotation.set(0, 0, 0);
+  built.baseEmissive.forEach((hex, mat) => mat.emissive.setHex(hex));
+  pickables.forEach(mesh => {
+    const part = String(mesh.userData.part || '');
+    if (part.startsWith('blade-')) mesh.userData.label = bladeDisplayName(part.replace('blade-', ''), turbine);
+  });
+  const bladeLabels = built.bladeLabels.map(({ mesh, localTip, letter }) => {
+    const el = document.createElement('div');
+    el.className = 'blade-tip-label';
+    el.textContent = bladeDisplayName(letter, turbine);
+    host.appendChild(el);
+    return { mesh, localTip, el };
+  });
+  camera.userData.zoom = 0.9;
 
   const START_ZOOM = 0.9;
   const panOffset = new THREE.Vector3();
@@ -2983,7 +3074,10 @@ async function mountTurbine3D(host, turbine, onPick) {
   const tipWorld = new THREE.Vector3();
   const spin = { frame: 0 };
   const loop = () => {
-    if (TURBINE_3D !== spin || epoch !== STATE.assetEpoch) return;
+    if (TURBINE_3D !== spin || epoch !== STATE.assetEpoch) {
+      if (TURBINE_3D === spin) stopTurbine3D();   // another asset view took over: free this renderer now
+      return;
+    }
     pivot.updateMatrixWorld(true);
     const w = host.clientWidth;
     const h = host.clientHeight;
@@ -3003,6 +3097,7 @@ async function mountTurbine3D(host, turbine, onPick) {
   };
   TURBINE_3D = spin;
   TURBINE_3D.renderer = renderer;
+  TURBINE_3D.scene = scene;
   TURBINE_3D.ro = ro;
   TURBINE_3D.frame = requestAnimationFrame(loop);
 }
@@ -3328,7 +3423,7 @@ function paintBladeComparison(turbine, row) {
 function saveOverviewAnomaly(turbine) {
   const row = ensureOverviewAnomaly();
   if (!row) return;
-  const map = anomalyBoxes();
+  const map = { ...anomalyBoxes() };
   const prev = map[row.id] || {};
   const severity = Number(document.getElementById('overview-anomaly-severity')?.value) || row.cat || 2;
   const type = (document.getElementById('overview-anomaly-type')?.value || '').trim();
@@ -3349,7 +3444,7 @@ function saveOverviewAnomaly(turbine) {
     box
   };
   writeAnomalyBoxes(map);
-  const overrides = defectOverrides();
+  const overrides = { ...defectOverrides() };
   overrides[row.id] = { ...(overrides[row.id] || {}), cat: severity, name: type };
   writeDefectOverrides(overrides);
   STATE.overviewDraftBox = null;
@@ -3365,7 +3460,7 @@ function saveOverviewAnomaly(turbine) {
 function createOverviewAnomaly(turbine) {
   const current = ensureOverviewAnomaly();
   const id = `custom-${Date.now()}`;
-  const map = anomalyBoxes();
+  const map = { ...anomalyBoxes() };
   const owner = anomalyOwner();
   map[id] = {
     turbine: owner.turbine,
@@ -5568,11 +5663,38 @@ function setAnalyticsCatFilter(cat) {
 }
 
 /**
- * The donut and severity charts are rebuilt when a filter changes. Chart.js repaints a chart after its own click
- * handler returns, so a handler that rebuilds its chart runs the change just after the event instead.
+ * The donut and severity charts are redrawn from scratch when a filter changes. Chart.js repaints a chart after its own
+ * click handler returns, so a handler that redraws its chart runs the change just after the event instead.
  */
 function afterChartEvent(fn) {
   setTimeout(fn, 0);
+}
+
+/**
+ * Puts `config` on the chart already drawn on this canvas instead of destroying it and building another. The datasets
+ * are new objects, so Chart.js treats the bars and slices as new and grows them in exactly as on a fresh chart; hover and
+ * tooltip start cleared, as on a fresh chart. `extras` are set on the chart before it draws.
+ */
+function drawChart(key, canvas, config, extras) {
+  const chart = CHARTS[key];
+  if (!chart || chart.canvas !== canvas) {
+    chart?.destroy();
+    CHARTS[key] = Object.assign(new Chart(canvas.getContext('2d'), config), extras);
+    return CHARTS[key];
+  }
+  // Chart.js puts off a resize until the next frame while the chart animates, so end any grow-in or hover animation first:
+  // the new bars and slices then grow in from the size measured here.
+  chart.stop();
+  chart.resize();   // the panel may have just changed size (the filter bar shows or hides): measure it now, as a new chart would
+  chart.setActiveElements([]);
+  chart.tooltip?.setActiveElements([], { x: 0, y: 0 });
+  chart._lastEvent = null;   // else update() replays the last pointer move over the new bars
+  chart.clear();
+  Object.assign(chart, extras);
+  chart.data = config.data;
+  chart.options = config.options;
+  chart.update();
+  return chart;
 }
 
 /** Pointer cursor over clickable chart parts. */
@@ -5628,7 +5750,6 @@ function renderAnalyticsSummary() {
 function renderHealthChart() {
   const canvas = document.getElementById('chart-health');
   if (!canvas) return;
-  if (CHARTS.health) CHARTS.health.destroy();
 
   const theme = getChartTheme();
   const turbines = STATE.db.turbines || [];
@@ -5639,7 +5760,7 @@ function renderHealthChart() {
 
   syncHealthPanelLink();
   const tickSelected = (ctx) => ctx.index === analyticsSelectedIndex();
-  CHARTS.health = new Chart(canvas.getContext('2d'), {
+  drawChart('health', canvas, {
     type: 'bar',
     plugins: [SELECTED_BAR_GLOW],
     data: {
@@ -5751,7 +5872,6 @@ const DONUT_CENTER_TOTAL = {
 function renderDefectPieChart() {
   const canvas = document.getElementById('chart-defects');
   if (!canvas) return;
-  if (CHARTS.defects) CHARTS.defects.destroy();
 
   const theme = getChartTheme();
   const picked = STATE.analyticsType;
@@ -5785,7 +5905,7 @@ function renderDefectPieChart() {
     : picked != null ? { value: fmt(pickedCount), label: picked }
     : { value: fmt(total), label: total === 1 ? 'finding' : 'findings' };
 
-  CHARTS.defects = new Chart(canvas.getContext('2d'), {
+  drawChart('defects', canvas, {
     type: 'doughnut',
     plugins: [DONUT_CENTER_TOTAL],
     data: {
@@ -5855,14 +5975,12 @@ function renderDefectPieChart() {
         }
       }
     }
-  });
-  CHARTS.defects.$centerTotal = center;
+  }, { $centerTotal: center });
 }
 
 function renderSeverityChart() {
   const canvas = document.getElementById('chart-severity');
   if (!canvas) return;
-  if (CHARTS.severity) CHARTS.severity.destroy();
 
   const theme = getChartTheme();
   const picked = STATE.analyticsCat;
@@ -5875,7 +5993,7 @@ function renderSeverityChart() {
   const colors = SEVERITY_COLORS.map((c, i) => (picked == null || picked === i + 1 ? c : hexAlpha(c, 0.22)));
   const tickSelected = (ctx) => picked != null && ctx.index === picked - 1;
 
-  CHARTS.severity = new Chart(canvas.getContext('2d'), {
+  drawChart('severity', canvas, {
     type: 'bar',
     plugins: [SELECTED_CAT_GLOW],
     data: {
@@ -6253,6 +6371,7 @@ function initBgCanvas() {
   for (let i = 0; i < 60; i++) {
     pts.push({ x: Math.random()*W, y: Math.random()*H, vx:(Math.random()-.5)*.3, vy:(Math.random()-.5)*.3, r:Math.random()+0.3 });
   }
+  let raf = 0;
   function frame() {
     ctx.clearRect(0,0,W,H);
     pts.forEach(p => {
@@ -6262,9 +6381,14 @@ function initBgCanvas() {
       ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI*2);
       ctx.fillStyle = 'rgba(15,164,175,0.4)'; ctx.fill();
     });
-    requestAnimationFrame(frame);
+    raf = requestAnimationFrame(frame);
   }
   frame();
+  // Paused while the page is hidden; the dots carry on from where they were when it is shown again.
+  document.addEventListener('visibilitychange', () => {
+    cancelAnimationFrame(raf);
+    raf = document.hidden ? 0 : requestAnimationFrame(frame);
+  });
 }
 
 // ══════════════════════════════════════════════════
@@ -6631,20 +6755,18 @@ const REPORT_COLUMNS = [
   ['status', 'Status']
 ];
 
+/** Shared, read-only: copy it before changing it (see readStoredJson). */
 function defectOverrides() {
-  try { return JSON.parse(localStorage.getItem(orgScopedKey('compliq_defect_overrides')) || '{}'); }
-  catch { return {}; }
+  return readStoredJson(orgScopedKey('compliq_defect_overrides')) || {};
 }
 
 function writeDefectOverrides(map) {
-  localStorage.setItem(orgScopedKey('compliq_defect_overrides'), JSON.stringify(map));
+  writeStoredJson(orgScopedKey('compliq_defect_overrides'), map);
 }
 
 function visibleReportColumns() {
-  try {
-    const saved = JSON.parse(localStorage.getItem('compliq_report_columns') || 'null');
-    if (Array.isArray(saved) && saved.length) return saved;
-  } catch { /* keep the full table */ }
+  const saved = readStoredJson('compliq_report_columns');   // unreadable: keep the full table
+  if (Array.isArray(saved) && saved.length) return saved;
   return REPORT_COLUMNS.map(col => col[0]);
 }
 
@@ -6691,7 +6813,7 @@ function renderColumnPicker(host) {
         input.checked = true;
         return;
       }
-      localStorage.setItem('compliq_report_columns', JSON.stringify(next));
+      writeStoredJson('compliq_report_columns', next);
       applyReportColumns();
       const other = document.getElementById(host.id === 'defect-column-picker' ? 'report-column-picker' : 'defect-column-picker');
       if (other && !other.hidden) renderColumnPicker(other);
@@ -6744,7 +6866,7 @@ function saveDefectOverrideFrom(catValue, nameValue) {
   if (!raw) return;
   const cat = Number(catValue);
   const name = String(nameValue || '').trim();
-  const map = defectOverrides();
+  const map = { ...defectOverrides() };
   const entry = {};
   if (cat >= 1 && cat <= 5 && cat !== raw.cat) entry.cat = cat;
   if (name && name !== raw.finding) entry.name = name;
@@ -6776,7 +6898,7 @@ function saveReportFindingOverride() {
 function resetDefectOverride() {
   const id = STATE.reviewFindingId || STATE.activeDefect?.findingId;
   if (!id) return;
-  const map = defectOverrides();
+  const map = { ...defectOverrides() };
   delete map[id];
   writeDefectOverrides(map);
   const turbine = STATE.db?.turbines?.find(x => x.id === STATE.selectedTurbineId) || STATE.db?.turbines?.[0];
