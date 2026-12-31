@@ -18,7 +18,7 @@ import numpy as np
 from PIL import Image
 
 from .imaging import sha256_file
-from .tiling import TileParams, cut_tile, map_to_photo, reconcile, tile_grid
+from .tiling import Box, TileParams, cut_tile, map_to_photo, reconcile, tile_grid
 
 DEMO_MODEL = "demo"   # special model path: replays *.truth.json sidecars made by the sample generator
 WHOLE = "whole"
@@ -247,12 +247,17 @@ class TiledSpecDetector:
                 "routing": self.routing, "custom_code": self.custom_code if self.routing else None}
 
     def detect(self, img: Image.Image, photo_path: Path | None = None) -> DetectionList:
+        raw, tiles = self.tile_boxes(img)
+        return self.clean_up(raw, tiles, img.size[0], img.size[1], self.nms_in_tiles)
+
+    def tile_boxes(self, img: Image.Image) -> tuple[list[Box], int]:
+        """The model on every tile: the boxes moved back into photo pixels, before the clean-up, and the tile count."""
         p = self.params
         # Ultralytics reads arrays as BGR (like cv2.imread); the photo is already upright (EXIF applied)
         bgr = np.asarray(img.convert("RGB"))[:, :, ::-1]
         h, w = bgr.shape[:2]
         grid = tile_grid(w, h, p.tile_size, p.stride)
-        raw = []
+        raw: list[Box] = []
         for i in range(0, len(grid), p.batch):
             chunk = grid[i:i + p.batch]
             for t, r in zip(chunk, self._predict([cut_tile(bgr, t, p.tile_size) for t in chunk])):
@@ -260,11 +265,16 @@ class TiledSpecDetector:
                     continue
                 raw += map_to_photo(r.boxes.xyxy.cpu().numpy(), r.boxes.conf.cpu().numpy(),
                                     r.boxes.cls.cpu().numpy(), t, w, h, self.names, self.code_of, len(raw))
+        return raw, len(grid)
+
+    def clean_up(self, raw: list[Box], tiles: int, w: int, h: int, nms_in_tiles: bool | None) -> DetectionList:
+        """The three clean-up steps on a photo's tile boxes, and the audit."""
+        p = self.params
         kept, removed, counts = reconcile(raw, p)
         out = DetectionList(RawDetection(b.name, b.conf, b.x1 / w, b.y1 / h, b.x2 / w, b.y2 / h,
                                          pieces=1 + len(b.parts)) for b in kept)
-        out.audit = {"mode": TILES640, "tile_size": p.tile_size, "overlap": p.overlap, "tiles": len(grid),
-                     "raw": len(raw), "kept": len(kept), "removed": counts, "nms_in_tiles": self.nms_in_tiles,
+        out.audit = {"mode": TILES640, "tile_size": p.tile_size, "overlap": p.overlap, "tiles": tiles,
+                     "raw": len(raw), "kept": len(kept), "removed": counts, "nms_in_tiles": nms_in_tiles,
                      "suppressed": removed}
         return out
 
@@ -286,6 +296,71 @@ class DemoDetector:
         data = json.loads(side.read_text(encoding="utf-8"))
         return [RawDetection(d["class"], float(d.get("confidence", 0.8)), *map(float, d["bbox"]))
                 for d in data.get("detections", [])]
+
+
+# ---------------------------------------------------------------- stored model output
+def run_model(det: Detector, img: Image.Image, photo_path: Path | None,
+              conf_floor: float) -> tuple[list[RawDetection], dict[str, Any]]:
+    """detect(), plus what the model returned in a form that can be stored as JSON and replayed later without the
+    model (replay_model). Tiles 640 stores the tile boxes before the clean-up, so the clean-up runs again on replay
+    exactly as it does after the model; the other modes store the boxes and the confidence floor they were asked at."""
+    if isinstance(det, TiledSpecDetector):
+        raw, tiles = det.tile_boxes(img)
+        out = det.clean_up(raw, tiles, img.size[0], img.size[1], det.nms_in_tiles)
+        return out, {"kind": TILES640, "size": list(img.size), "tiles": tiles, "nms_in_tiles": det.nms_in_tiles,
+                     "boxes": [[b.x1, b.y1, b.x2, b.y2, b.conf, b.cls, b.tile_id] for b in raw]}
+    out = det.detect(img, photo_path)
+    # the floor the weights were actually asked at (load_detector caches them per floor rounded to 4 places)
+    stored = {"kind": "boxes", "floor": getattr(det, "conf_floor", conf_floor),
+              "boxes": [[r.cls_name, r.confidence, r.x0, r.y0, r.x1, r.y1, r.pieces] for r in out]}
+    if isinstance(det, DemoDetector):
+        stored["sidecar"] = _sidecar_sig(photo_path)
+    return out, stored
+
+
+def _sidecar_sig(photo_path: Path | None) -> list[int] | None:
+    """The demo model's "output" is the photo's truth sidecar: replayed only while that file is unchanged."""
+    side = photo_path.with_name(photo_path.name + ".truth.json") if photo_path is not None else None
+    if side is None or not side.exists():
+        return None
+    st = side.stat()
+    return [st.st_size, st.st_mtime_ns]
+
+
+def replay_model(det: Detector | None, output: dict[str, Any], conf_floor: float,
+                 photo_path: Path | None = None) -> list[RawDetection] | None:
+    """What detect() would return now, rebuilt from stored model output (run_model) with the current class map and
+    clean-up settings. None when it cannot be rebuilt exactly and the model has to run: another kind of detector, or
+    a confidence floor below the stored one (the model would return boxes that were never stored). A higher floor
+    keeps the stored boxes the model would still return: it drops a box only when its score is not above the floor,
+    compared in float32 as Ultralytics does."""
+    kind = output.get("kind")
+    if det is None:
+        return [] if kind == "boxes" and not output.get("boxes") else None
+    if kind == TILES640:
+        if not isinstance(det, TiledSpecDetector):
+            return None
+        w, h = output["size"]
+        raw = [Box(float(x1), float(y1), float(x2), float(y2), float(conf), int(c), det.names.get(int(c), str(c)),
+                   det.code_of.get(int(c)), int(tile), i)
+               for i, (x1, y1, x2, y2, conf, c, tile) in enumerate(output.get("boxes") or [])]
+        return det.clean_up(raw, int(output["tiles"]), int(w), int(h), output.get("nms_in_tiles"))
+    if kind != "boxes" or isinstance(det, TiledSpecDetector):
+        return None
+    boxes = [RawDetection(str(n), float(s), float(x0), float(y0), float(x1), float(y1), int(pieces))
+             for n, s, x0, y0, x1, y1, pieces in output.get("boxes") or []]
+    if isinstance(det, DemoDetector):                    # replays the sidecars whatever the floor
+        return boxes if output.get("sidecar") == _sidecar_sig(photo_path) else None
+    floor = output.get("floor")
+    if floor is None:
+        return None
+    conf_floor = getattr(det, "conf_floor", conf_floor)
+    if floor == conf_floor:
+        return boxes
+    if isinstance(det, UltralyticsDetector) and not det.tiled and conf_floor > floor:
+        limit = np.float32(conf_floor)
+        return [b for b in boxes if np.float32(b.confidence) > limit]
+    return None
 
 
 _cache: dict[tuple, Detector] = {}

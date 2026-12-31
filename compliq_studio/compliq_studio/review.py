@@ -3,13 +3,19 @@ missing boxes by hand or mark a photo unusable, then approves the package. Appro
 change to the package voids it and Upload locks again."""
 from __future__ import annotations
 
+import copy
 import functools
+import logging
+import os
+import threading
+import time
 from datetime import datetime, timezone
 from typing import Any
 
 from .config import Config
 from .imaging import load_rgb, render_annotated
-from .package import build_package, kept_detections, package_fingerprint
+from .package import (begin_package_change, build_package, kept_detections, package_fingerprint, package_stale,
+                      update_package)
 from ulid import ULID
 
 from .scheme import distance_m, parse_blade_code, zone_for
@@ -20,6 +26,7 @@ from .workspace import Workspace
 
 STATES = ("pending", "approved", "failed")
 MAX_HISTORY = 2000
+log = logging.getLogger(__name__)
 
 
 def now_iso() -> str:
@@ -79,7 +86,8 @@ def summary(ws: Workspace) -> dict[str, Any]:
         counts[pts.get(c, {}).get("state", "pending")] += 1
     pkg = review.get("package") or {}
     fp = package_fingerprint(ws)
-    approved = bool(pkg.get("approved")) and pkg.get("fingerprint") == fp
+    # stale: a saved edit whose package rebuild failed or never finished; the package on disk misses it
+    approved = bool(pkg.get("approved")) and pkg.get("fingerprint") == fp and not package_stale(ws)
     not_analysed = sum(1 for it in items.values() if analysis_status(it) == NOT_ANALYSED)
     return {"reviewable": len(codes), **counts, "not_analysed": not_analysed,
             "all_reviewed": counts["pending"] == 0 and (bool(codes) or bool(not_analysed)),
@@ -101,6 +109,133 @@ def _rerender(ws: Workspace, cfg: Config, code: str, item: dict, rp: dict) -> No
                      int(cfg.get("export.annotated_long_edge", 2400)),
                      footer=annotation_footer(code, item, len(kept), insp.get("blade_length_m")),
                      removed=list((rp.get("removed") or {}).values()))
+
+
+# ---- annotated copies redrawn after a review edit ------------------------------------------------------------------
+# Redrawing a photo's annotated QA copy decodes the full-size photo, so it is done on a worker thread after the edit's
+# response: one worker per inspection. Each job carries the photo's results and review as they were saved, so the
+# copy is drawn exactly as before; a photo edited again before its turn is drawn once, with the latest boxes. The
+# photos still to draw are also listed in annotate_pending.json, so a copy the app closed before drawing (or one
+# that failed) is drawn on the next look at it or before the next run.
+_REDRAW = threading.Condition()
+_QUEUES: dict[str, dict[str, Any]] = {}
+PENDING_FILE = "annotate_pending"
+
+
+def _queue_of(ws: Workspace) -> dict[str, Any]:
+    key = os.path.normcase(os.path.abspath(ws.qa_dir))
+    return _QUEUES.setdefault(key, {"jobs": {}, "busy": None, "errors": {}, "worker": False})
+
+
+def _mark_pending(ws: Workspace, add: str | None = None, drop: str | None = None) -> None:
+    """Called holding _REDRAW."""
+    codes = set((ws.read(PENDING_FILE) or {}).get("codes") or [])
+    new = (codes | {add} if add else codes) - ({drop} if drop else set())
+    if new != codes:
+        ws.write(PENDING_FILE, {"codes": sorted(new)})
+
+
+def _queue_redraw(ws: Workspace, cfg: Config, code: str, item: dict, rp: dict) -> None:
+    """Called holding ws.lock, after review.json was written, so jobs queue up in the order the edits were saved."""
+    job = (ws, cfg, code, copy.deepcopy(item), copy.deepcopy(rp))
+    with _REDRAW:
+        q = _queue_of(ws)
+        q["jobs"].pop(code, None)
+        q["jobs"][code] = job
+        if not q["worker"]:
+            q["worker"] = True
+            threading.Thread(target=_redraw_worker, args=(q,), name=f"redraw {ws.key}", daemon=True).start()
+        try:
+            _mark_pending(ws, add=code)
+        except OSError as e:                  # only the after-restart retry is lost
+            log.warning("could not note the pending redraw of %s in %s: %s", code, ws.key, e)
+
+
+def _redraw_worker(q: dict[str, Any]) -> None:
+    while True:
+        with _REDRAW:
+            if not q["jobs"]:
+                q["worker"] = False
+                _REDRAW.notify_all()
+                return
+            code = next(iter(q["jobs"]))
+            ws, cfg, _, item, rp = q["jobs"].pop(code)
+            q["busy"] = code
+        error = None
+        try:
+            _rerender(ws, cfg, code, item, rp)
+        except Exception as e:                # kept in the list: tried again on the next look or run
+            error = f"{e.__class__.__name__}: {e}"
+            log.warning("could not redraw the annotated copy of %s in %s: %s", code, ws.key, error)
+            try:
+                ws.log(f"{code}: could not redraw the annotated copy after a review edit: {error}")
+            except OSError:
+                pass
+        with _REDRAW:
+            q["busy"] = None
+            if error:
+                q["errors"][code] = error
+                try:                          # its error is only reported while it is listed
+                    _mark_pending(ws, add=code)
+                except OSError:
+                    pass
+            else:
+                q["errors"].pop(code, None)
+                if code not in q["jobs"]:
+                    try:
+                        _mark_pending(ws, drop=code)
+                    except OSError:
+                        pass
+            _REDRAW.notify_all()
+
+
+def wait_for_redraws(ws: Workspace, code: str | None = None, timeout: float = 120.0) -> str | None:
+    """Waits until the photo's queued annotated copy (or, without a code, every queued copy of the inspection) is
+    drawn. Returns the error of its last attempt if that failed and the copy is still listed as pending, else None."""
+    deadline = time.monotonic() + timeout
+    with _REDRAW:
+        q = _queue_of(ws)
+        if code in q["jobs"]:                 # someone is waiting for this photo: draw it next
+            q["jobs"] = {code: q["jobs"].pop(code), **q["jobs"]}
+        while (code in q["jobs"] or q["busy"] == code) if code else (q["jobs"] or q["busy"]):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("the annotated copy is still being drawn")
+            _REDRAW.wait(left)
+        if not q["errors"]:
+            return None
+        # a copy no longer listed has nothing left to draw: its old error no longer applies
+        listed = set((ws.read(PENDING_FILE) or {}).get("codes") or [])
+        for c in [c for c in q["errors"] if c not in listed]:
+            q["errors"].pop(c)
+        if code:
+            return q["errors"].get(code)
+        return next(iter(q["errors"].values()), None)
+
+
+def flush_redraws(ws: Workspace, cfg: Config, code: str | None = None, timeout: float = 120.0) -> str | None:
+    """wait_for_redraws, after queueing again the copies listed as pending that no worker holds (the app was closed
+    before drawing them, or drawing failed)."""
+    listed = set((ws.read(PENDING_FILE) or {}).get("codes") or [])
+    if code is not None:
+        listed &= {code}
+    if listed:
+        with ws.lock:
+            with _REDRAW:
+                q = _queue_of(ws)
+                listed -= set(q["jobs"]) | {q["busy"]}
+            if listed:
+                items = (ws.read("run") or {}).get("items", {})
+                points = (ws.read("review") or {}).get("points", {})
+                for c in sorted(listed):
+                    it = items.get(c)
+                    if it and it.get("status") == "inspected" and is_analysed(it):
+                        _queue_redraw(ws, cfg, c, it, points.get(c) or {})
+                    else:                     # no longer a photo with findings: nothing to draw
+                        with _REDRAW:
+                            _mark_pending(ws, drop=c)
+                            q["errors"].pop(c, None)
+    return wait_for_redraws(ws, code, timeout)
 
 
 def annotation_footer(code: str, item: dict, n_kept: int, blade_length: float | None) -> str:
@@ -237,11 +372,18 @@ def apply_action(ws: Workspace, cfg: Config, code: str, action: str, by: str | N
                                              "detection_id": detection_id, "reason": reason,
                                              **({"class": cls} if cls else {})})
     review["history"] = review["history"][-MAX_HISTORY:]
+    base = begin_package_change(ws) if changes_package else None
     ws.write("review", review)
     if changes_package:
-        build_package(ws, cfg)
-        if action in ("remove_detection", "restore_detection", "add_detection", "relabel_detection"):
-            _rerender(ws, cfg, code, item, rp)
+        try:
+            update_package(ws, cfg, base)             # only this photo's part of the package changes
+        except Exception as e:
+            ws.log(f"{code}: the package could not be rebuilt after {action}: {e.__class__.__name__}: {e}; "
+                   "it stays unapproved until a rebuild succeeds")
+            raise
+        finally:
+            if action in ("remove_detection", "restore_detection", "add_detection", "relabel_detection"):
+                _queue_redraw(ws, cfg, code, item, rp)    # drawn after the response; see wait_for_redraws
     return point_view(code, item, rp)
 
 

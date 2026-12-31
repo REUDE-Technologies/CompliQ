@@ -21,6 +21,7 @@ This is built from the spec's text. Where the text leaves a detail open, the cho
 """
 from __future__ import annotations
 
+import heapq
 import math
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -29,6 +30,10 @@ import numpy as np
 
 COATING = "coating_gelcoat_damage"
 CONFLICT_WINNERS = ("crack", "leading_edge_erosion")
+# Settings only the three clean-up steps read. The model's tile boxes do not depend on them, so a change to one of
+# these reconciles the stored tile boxes again without a new model run.
+CLEAN_UP_PARAMS = ("cross_tile_iou", "class_conflict_iou", "merge", "merge_max_gap_px", "merge_max_other_class_cover",
+                   "merge_min_fill_ratio", "merge_max_side_px")
 
 
 # ---------------------------------------------------------------- settings
@@ -231,15 +236,53 @@ def _entry(b: Box, reason: str, by: Box | None) -> dict[str, Any]:
     return e
 
 
+# Up to this many boxes the plain loops are quicker than setting up the arrays that narrow the search
+_FEW = 48
+
+
+def _coords(boxes: list[Box]) -> np.ndarray:
+    rows = [[float(b.x1), float(b.y1), float(b.x2), float(b.y2)] for b in boxes]
+    return np.array(rows, dtype=np.float64).reshape(-1, 4)
+
+
+def _overlapping(xy: np.ndarray, b: Box) -> np.ndarray:
+    """Which rows of xy share some area with b. Only narrows the search: a box that shares none has IoU 0, and the
+    boxes left are still compared with iou() itself, so the result is the one the plain loop gives."""
+    return ((np.minimum(xy[:, 2], b.x2) > np.maximum(xy[:, 0], b.x1))
+            & (np.minimum(xy[:, 3], b.y2) > np.maximum(xy[:, 1], b.y1)))
+
+
 # ---------------------------------------------------------------- the three steps
 def reconcile_duplicates(boxes: list[Box], iou_thr: float) -> tuple[list[Box], list[dict]]:
     """Step 1. Highest confidence first; dropped when a kept box has the same class, another tile and IoU >= thr."""
+    order = sorted(boxes, key=lambda x: (-x.conf, x.idx))
     kept: list[Box] = []
     dropped: list[dict] = []
-    for b in sorted(boxes, key=lambda x: (-x.conf, x.idx)):
-        hit = next((k for k in kept if k.cls == b.cls and k.tile_id != b.tile_id and iou(k, b) >= iou_thr), None)
+    if len(order) <= _FEW:
+        for b in order:
+            hit = next((k for k in kept if k.cls == b.cls and k.tile_id != b.tile_id and iou(k, b) >= iou_thr), None)
+            if hit is None:
+                kept.append(b)
+            else:
+                dropped.append(_entry(b, "duplicate", hit))
+        return kept, dropped
+    xy = _coords(order)
+    cls = np.array([b.cls for b in order], dtype=np.int64)
+    tile = np.array([b.tile_id for b in order], dtype=np.int64)
+    kept_at = np.empty(len(order), dtype=np.intp)   # positions in `order` of the kept boxes, in the order kept
+    n_kept = 0
+    for i, b in enumerate(order):
+        hit = None
+        if n_kept:
+            ks = kept_at[:n_kept]
+            near = (cls[ks] == b.cls) & (tile[ks] != b.tile_id)
+            if iou_thr > 0:
+                near &= _overlapping(xy[ks], b)
+            hit = next((order[j] for j in ks[near] if iou(order[j], b) >= iou_thr), None)
         if hit is None:
             kept.append(b)
+            kept_at[n_kept] = i
+            n_kept += 1
         else:
             dropped.append(_entry(b, "duplicate", hit))
     return kept, dropped
@@ -248,11 +291,17 @@ def reconcile_duplicates(boxes: list[Box], iou_thr: float) -> tuple[list[Box], l
 def resolve_class_conflicts(boxes: list[Box], iou_thr: float) -> tuple[list[Box], list[dict]]:
     """Step 2. A Coating & Gelcoat box with IoU >= thr against a Cracks or Leading Edge Erosion box is dropped."""
     winners = [b for b in boxes if b.code in CONFLICT_WINNERS]
+    wxy = _coords(winners) if len(winners) > _FEW and iou_thr > 0 else None
     kept: list[Box] = []
     dropped: list[dict] = []
     for b in boxes:
         if b.code == COATING and winners:
-            best = max(winners, key=lambda w: (iou(w, b), w.conf))
+            # winners that share no area have IoU 0: with a threshold above 0 they can neither win nor drop the box
+            near = winners if wxy is None else [winners[j] for j in np.flatnonzero(_overlapping(wxy, b))]
+            if not near:
+                kept.append(b)
+                continue
+            best = max(near, key=lambda w: (iou(w, b), w.conf))
             if iou(best, b) >= iou_thr:
                 dropped.append(_entry(b, "class_conflict", best))
                 continue
@@ -291,26 +340,67 @@ def merge_close_boxes(boxes: list[Box], p: TileParams) -> tuple[list[Box], list[
         lo, hi = sorted((a.idx, b.idx))
         return (g, -iou(a, b), lo, hi)
 
-    cands: dict[tuple[int, int], tuple] = {}
-    ids = list(alive)
-    for i, ia in enumerate(ids):
-        for ib in ids[i + 1:]:
-            k = pair_key(alive[ia], alive[ib])
-            if k is not None:
-                cands[(k[2], k[3])] = k
+    # Candidate pairs in a heap, smallest key first: the same order as sorting them all on every pass. An entry
+    # holds the version of both boxes when it was made; a box joined into another gets a new version, so the entries
+    # made with its old shape are passed over when they come up.
+    ver: dict[int, int] = {i: 0 for i in alive}
+    heap: list[tuple[tuple, int, int]] = []
+
+    def push(a: Box, b: Box) -> None:
+        k = pair_key(a, b)
+        if k is not None:
+            heapq.heappush(heap, (k, ver[k[2]], ver[k[3]]))
+
+    # With many boxes, the live boxes as arrays (one row per idx) narrow down which boxes are measured: only boxes of
+    # one class whose gap could be within the limit on both axes can pair up, and only boxes the joined rectangle
+    # overlaps can be newly covered by it. The boxes left are measured with gap() and _inter() themselves, as before.
+    many = len(alive) > _FEW
+    size = max(alive, default=-1) + 1 if many else 0
+    xy = np.zeros((size, 4), dtype=np.float64)
+    cls = np.full(size, -1, dtype=np.int64)
+    live = np.zeros(size, dtype=bool)
+    for b in alive.values() if many else ():
+        xy[b.idx], cls[b.idx], live[b.idx] = (float(b.x1), float(b.y1), float(b.x2), float(b.y2)), b.cls, True
+    reach = p.merge_max_gap_px * (1 + 1e-9) + 1e-9
+
+    def within_reach(b: Box) -> list[Box]:
+        if not many:
+            return [o for o in alive.values() if o.idx != b.idx]
+        dx = np.maximum(xy[:, 0], b.x1) - np.minimum(xy[:, 2], b.x2)
+        dy = np.maximum(xy[:, 1], b.y1) - np.minimum(xy[:, 3], b.y2)
+        return [alive[int(j)] for j in np.flatnonzero(live & (cls == b.cls) & (dx <= reach) & (dy <= reach))
+                if int(j) != b.idx]
+
+    def covered_others(a: Box, u: Box) -> list[Box]:
+        if not many:
+            return list(alive.values())
+        return [alive[int(i)] for i in np.flatnonzero(live & (cls != a.cls) & _overlapping(xy, u))]
+
+    for b in boxes:
+        for o in within_reach(b):
+            if o.idx > b.idx:
+                push(b, o)
     merged_log: list[tuple[Box, Box]] = []      # (absorbed box as it was, the box it joined)
-    while cands:
+    while heap:
         chosen = None
-        for k in sorted(cands.values()):
+        passed: list[tuple[tuple, int, int]] = []   # still candidates: they may pass once other boxes are joined
+        while heap:
+            entry = heapq.heappop(heap)
+            k, va, vb = entry
+            if ver.get(k[2]) != va or ver.get(k[3]) != vb:
+                continue                              # a box of this pair has been joined since
             a, b = alive[k[2]], alive[k[3]]
             u = _enclose(a, b)
+            # the size and fill limits read only the two boxes: a pair refused by one stays refused while both boxes
+            # are unchanged, so it is not kept as a candidate (a box that changes is paired again)
             if p.merge_max_side_px and max(u.x2 - u.x1, u.y2 - u.y1) > p.merge_max_side_px:
                 continue
             if p.merge_min_fill_ratio:
                 # Spec text: "merged box must be this full" - measured as the two parts' area over the joined box
                 if (a.area + b.area - _inter(a, b)) / max(u.area, 1e-9) < p.merge_min_fill_ratio:
                     continue
-            if _newly_covered_other(a, b, u, list(alive.values()), p.merge_max_other_class_cover) is not None:
+            if _newly_covered_other(a, b, u, covered_others(a, u), p.merge_max_other_class_cover) is not None:
+                passed.append(entry)
                 continue
             chosen = (a, b, u)
             break
@@ -321,12 +411,16 @@ def merge_close_boxes(boxes: list[Box], p: TileParams) -> tuple[list[Box], list[
         merged_log.append((lo, u))
         for gone in (a.idx, b.idx):
             alive.pop(gone, None)
-        cands = {key: v for key, v in cands.items() if a.idx not in key and b.idx not in key}
-        for other in alive.values():
-            k = pair_key(u, other)
-            if k is not None:
-                cands[(k[2], k[3])] = k
+            ver[gone] = ver.get(gone, 0) + 1
+            if many:
+                live[gone] = False
+        for entry in passed:
+            heapq.heappush(heap, entry)
+        for o in within_reach(u):
+            push(u, o)
         alive[u.idx] = u
+        if many:
+            xy[u.idx], live[u.idx] = (float(u.x1), float(u.y1), float(u.x2), float(u.y2)), True
     # each absorbed box points at the box it ended up in
     final_of = {}
     for b in alive.values():
@@ -347,5 +441,5 @@ def reconcile(boxes: list[Box], p: TileParams) -> tuple[list[Box], list[dict], d
     return kept, d1 + d2 + d3, {"duplicate": len(d1), "class_conflict": len(d2), "merged": len(d3)}
 
 
-__all__ = ["TileParams", "Tile", "Box", "axis_positions", "tile_grid", "cut_tile", "map_to_photo", "iou", "gap",
-           "reconcile_duplicates", "resolve_class_conflicts", "merge_close_boxes", "reconcile"]
+__all__ = ["TileParams", "Tile", "Box", "CLEAN_UP_PARAMS", "axis_positions", "tile_grid", "cut_tile", "map_to_photo",
+           "iou", "gap", "reconcile_duplicates", "resolve_class_conflicts", "merge_close_boxes", "reconcile"]

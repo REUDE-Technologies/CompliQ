@@ -5,9 +5,13 @@
       WTG-001_2026-11-04_qa/     stays local, never uploaded
         annotated/               annotated QA copies (JPEG), one per photo
         webp/                    clean WebP cache the package is built from
+        raw_detections/          what the model returned per photo, so a settings change needs no new model run
+        tiling/                  Tiles 640: every box the clean-up removed or merged, per photo, with its reason
         inspection.json          turbine, date, inspection_id, model
         run.json                 raw model results per position code
         review.json              approvals, removed boxes, points marked unusable
+        package_state.json       what the last package build was made from; "stale" while an edit awaits its rebuild
+        annotate_pending.json    annotated copies still to redraw after review edits
         validation.json          last validator report
         upload.json              Cloudflare upload result
         qa_note.md               failed / unavailable points with reasons (ML2 hand-over)
@@ -60,6 +64,7 @@ def read_json(path: Path, default: Any = None) -> Any:
         return default
 
 
+_LOG_LOCK = threading.Lock()   # run_log.txt is written from the photo worker threads too
 _LOCKS: dict[str, threading.RLock] = {}
 _LOCKS_GUARD = threading.Lock()
 
@@ -83,6 +88,8 @@ class Workspace:
     images_dir = property(lambda self: self.package_dir / "images")
     webp_dir = property(lambda self: self.qa_dir / "webp")
     annotated_dir = property(lambda self: self.qa_dir / "annotated")
+    raw_dir = property(lambda self: self.qa_dir / "raw_detections")
+    tiling_dir = property(lambda self: self.qa_dir / "tiling")
     log_path = property(lambda self: self.qa_dir / "run_log.txt")
     qa_note_path = property(lambda self: self.qa_dir / "qa_note.md")
 
@@ -106,8 +113,9 @@ class Workspace:
 
     def log(self, message: str) -> None:
         self.qa_dir.mkdir(parents=True, exist_ok=True)
-        with self.log_path.open("a", encoding="utf-8") as f:
-            f.write(f"{datetime.now().isoformat(timespec='seconds')}  {message}\n")
+        line = f"{datetime.now().isoformat(timespec='seconds')}  {message}\n"
+        with _LOG_LOCK, self.log_path.open("a", encoding="utf-8") as f:
+            f.write(line)
 
     # ---- naming ----------------------------------------------------------
     @staticmethod

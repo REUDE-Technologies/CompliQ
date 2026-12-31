@@ -29,6 +29,7 @@ from . import __version__
 from .cloud import Cloud, CloudError, r2_image_key
 from .config import Config
 from .imaging import export_webp, load_rgb, sha256_file
+from .package import forget_package_base
 from .pipeline import RunError, _source_sig, normalise_date
 from .scanner import scan_input
 from .workspace import Workspace
@@ -108,6 +109,7 @@ def ingest_inspection(req: IngestRequest, cfg: Config, cloud: Cloud, progress: P
             n += 1
         ws, previous = Workspace(out, f"{key}-{n}"), None
     ws.qa_dir.mkdir(parents=True, exist_ok=True)
+    forget_package_base(ws)       # this upload may rewrite WebPs: the next review edit rebuilds the whole package
     old_ingest = (ws.read("ingest") or {}) if previous else {}
     if old_ingest.get("state") == "discarded":
         old_ingest = {}
