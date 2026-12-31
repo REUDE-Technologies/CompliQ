@@ -1021,16 +1021,22 @@ function renderActionCard(findings) {
   }
 }
 
+// A turbine counts toward health averages only when it has a published inspection and a health value: a fleet record
+// without one (hand-entered with just a name, say) is left out, instead of turning the average into NaN.
+function hasHealth(t) {
+  return !!t && !t.notInspected && t.health !== null && t.health !== '' && Number.isFinite(Number(t.health));
+}
+
 function renderMetrics() {
   const db = STATE.db;
   // Analytics: a turbine picked on "Fleet Health by Turbine" narrows the cards to that turbine.
   const picked = analyticsSelectedTurbine();
   const turbines = picked ? [picked] : db.turbines;
   const count = turbines.length;
-  // Turbines with no published inspection yet have no health to report: leave them out of the average.
-  const rated = turbines.filter(t => !t.notInspected);
+  // Turbines with no published inspection yet (or no health value) have no health to report: leave them out.
+  const rated = turbines.filter(hasHealth);
   const notInspected = count - rated.length;
-  const avgHealth = rated.length ? rated.reduce((s,t) => s + t.health, 0) / rated.length : 0;
+  const avgHealth = rated.length ? rated.reduce((s,t) => s + Number(t.health), 0) / rated.length : 0;
   const avgCoverage = db.turbines.length ? db.turbines.reduce((s,t) => s + t.inspCoverage, 0) / db.turbines.length : 0;
 
   if (picked && !rated.length) document.getElementById('m-health').textContent = '—';
@@ -1517,7 +1523,7 @@ function showFleetTurbinePop(card, t) {
     </div>
     <div class="fleet-pop-health">
       <span>${escHtml(healthText(t))}</span>
-      <div class="hbar-bg"><div class="hbar-fill ${cls}" style="width:${t.notInspected ? 0 : Number(t.health) || 0}%"></div></div>
+      <div class="hbar-bg"><div class="hbar-fill ${cls}" style="width:${hasHealth(t) ? Number(t.health) : 0}%"></div></div>
     </div>
     ${healthBasisLines(t).map(line => `<p class="fleet-pop-basis">${escHtml(line)}</p>`).join('')}
     <p>${escHtml(String(t.anomalies))} anomalies</p>
@@ -1569,7 +1575,7 @@ function renderAssetList(filter = 'all') {
       </div>
       <div class="asset-health-col">
         <span>${escHtml(healthText(t))}</span>
-        <div class="hbar-bg"><div class="hbar-fill ${cls}" style="width:${t.notInspected ? 0 : escHtml(String(t.health))}%"></div></div>
+        <div class="hbar-bg"><div class="hbar-fill ${cls}" style="width:${hasHealth(t) ? Number(t.health) : 0}%"></div></div>
       </div>
       <div class="asset-anom ${anomClass}">${escHtml(String(t.anomalies))} anomalies</div>
       <div class="asset-loc">
@@ -5604,9 +5610,9 @@ function renderAnalyticsSummary() {
   if (!el) return;
   const turbines = STATE.db.turbines || [];
   const defects = getAnalyticsDefects();
-  const rated = turbines.filter(t => !t.notInspected);
+  const rated = turbines.filter(hasHealth);
   const avgHealth = rated.length
-    ? Math.round(rated.reduce((s, t) => s + (Number(t.health) || 0), 0) / rated.length)
+    ? Math.round(rated.reduce((s, t) => s + Number(t.health), 0) / rated.length)
     : 0;
   const crit = defects.filter(d => Number(d.severity) >= 4).length;
   const warn = turbines.filter(t => t.status === 'warning' || t.status === 'critical').length;
@@ -5628,7 +5634,7 @@ function renderHealthChart() {
   const turbines = STATE.db.turbines || [];
   // "All organizations": two-line labels (code + organization), since codes like WTG-001 repeat across orgs.
   const labels = turbines.map(t => (ORG_VIEW.all && t.orgName ? [t.assetId, t.orgName] : t.assetId));
-  const data = turbines.map(t => (t.notInspected ? null : Number(t.health) || 0));
+  const data = turbines.map(t => (hasHealth(t) ? Number(t.health) : null));
   const matchIds = analyticsMatchingTurbineIds();
 
   syncHealthPanelLink();
@@ -6148,9 +6154,9 @@ function processAIQuery(q) {
   const db = STATE.db;
 
   // Same rules as the Analytics cards: health only for inspected turbines, findings from every source.
-  const rated = db.turbines.filter(t => !t.notInspected);
+  const rated = db.turbines.filter(hasHealth);
   if (query.includes('fleet') && query.includes('health')) {
-    const avg = rated.length ? rated.reduce((s,t) => s+t.health, 0) / rated.length : 0;
+    const avg = rated.length ? rated.reduce((s,t) => s+Number(t.health), 0) / rated.length : 0;
     return `Fleet health index: <strong>${avg.toFixed(1)}%</strong><br>${db.turbines.filter(t=>t.status==='critical').length} critical, ${db.turbines.filter(t=>t.status==='warning').length} advisory.`;
   }
   if (query.includes('critical') || (query.includes('defect') && (query.includes('sev') || query.includes('high')))) {
@@ -6163,7 +6169,7 @@ function processAIQuery(q) {
       }).join('<br>');
   }
   if (query.includes('lowest health') || query.includes('worst')) {
-    const worst = [...rated].sort((a,b) => a.health - b.health)[0];
+    const worst = [...rated].sort((a,b) => Number(a.health) - Number(b.health))[0];
     if (!worst) return 'No inspected turbines yet.';
     return `Lowest health: <strong>${escHtml(turbineLabel(worst))}</strong><br>Health: ${escHtml(`${healthPct(worst)} | Status: ${worst.status.toUpperCase()}`)}<br>Anomalies: ${escHtml(String(worst.anomalies))}<br>Location: ${escHtml(String(worst.location))}`;
   }
